@@ -811,8 +811,10 @@ fn a_target_inside_a_place_differing_only_in_case_clashes() {
     let plan = plan_link(&[a, b], &ctx(), ConflictPolicy::Backup, world(vec![]));
     assert!(
         matches!(plan.conflicts(), [c] if c.placement.package.as_str() == "b"
-            && matches!(&c.kind, ConflictKind::CaseOnly { other, at }
-                if other.as_str() == "a" && at == Path::new("/home/u/.config/App/a"))),
+            && matches!(&c.kind, ConflictKind::CaseNested { other, at }
+                if other.as_str() == "a" && at == Path::new("/home/u/.config/App/a"))
+            && !c.kind.resolvable()
+            && c.kind.describe().contains("inside")),
         "{:?}",
         plan.conflicts()
     );

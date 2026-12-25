@@ -209,6 +209,10 @@ pub enum ConflictKind {
     /// case-insensitive disk (macOS's default) they are one file. Refused
     /// on every system.
     CaseOnly { other: PackageName, at: PathBuf },
+    /// This target is inside a place another package's file takes, spelled
+    /// in another case (`app/a/b` against `App/a`): on a case-insensitive
+    /// disk it would need that file to be a folder. Refused on every system.
+    CaseNested { other: PackageName, at: PathBuf },
     /// The target isn't below `$HOME`. Can't happen for a target built from
     /// a manifest `Target`; refused rather than assumed.
     OutsideHome,
@@ -241,6 +245,11 @@ impl ConflictKind {
             Self::CaseOnly { other, at } => format!(
                 "package {other} places a file at {}, which differs from this one only in case: \
                  on a case-insensitive disk they are one file",
+                show(at)
+            ),
+            Self::CaseNested { other, at } => format!(
+                "package {other} places a file at {}; this target is inside it, spelled in \
+                 another case: on a case-insensitive disk that file would have to be a folder",
                 show(at)
             ),
             Self::OutsideHome => "it is outside your home directory".into(),
@@ -385,7 +394,7 @@ pub fn plan_link(
                 .map(|(at, other)| (*at, *other))
         });
         if let Some((at, other)) = near {
-            clashes.entry(i).or_insert(ConflictKind::CaseOnly {
+            clashes.entry(i).or_insert(ConflictKind::CaseNested {
                 other: other.clone(),
                 at: at.to_path_buf(),
             });

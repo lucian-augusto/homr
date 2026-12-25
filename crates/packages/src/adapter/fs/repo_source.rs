@@ -154,6 +154,24 @@ impl Walk<'_> {
         self.listing.skipped.push(Skipped { path, reason });
     }
 
+    /// Report `.<name>.homr-adopt` beside the named `file`, if it is there.
+    fn half_adopted(&mut self, source: &Path, file: &RelPath) -> Result<(), PackagesError> {
+        let name = format!(".{}{ADOPTING}", file.file_name());
+        let leftover = match file.parent() {
+            Some(parent) => parent.child(&name),
+            None => RelPath::new(&name),
+        };
+        let Ok(leftover) = leftover else {
+            return Ok(());
+        };
+        match find_exact(source, &leftover, &mut self.budget)? {
+            Found::Missing | Found::Dir(_) => {}
+            Found::Stopped => self.stop(leftover.as_str().to_owned()),
+            _ => self.skip(leftover.as_str().to_owned(), SkipReason::HalfAdopted),
+        }
+        Ok(())
+    }
+
     /// The budget ran out at `path`: said once, and nothing more is read.
     fn stop(&mut self, path: String) {
         self.stopped = true;
@@ -305,7 +323,9 @@ impl PackageSource for RepoSource {
                     if walk.stopped {
                         break;
                     }
-                    match find_exact(&source, file, &mut walk.budget)? {
+                    let found = find_exact(&source, file, &mut walk.budget)?;
+                    let named_file = !matches!(found, Found::Dir(_) | Found::Stopped);
+                    match found {
                         Found::Dir(path) => walk.dir(&path, Some(file), file.parts().count())?,
                         Found::File => walk.listing.files.push((*file).clone()),
                         Found::Link => {
@@ -314,6 +334,12 @@ impl PackageSource for RepoSource {
                         Found::Special => walk.skip(file.as_str().to_owned(), SkipReason::Special),
                         Found::Missing => walk.skip(file.as_str().to_owned(), SkipReason::NotFound),
                         Found::Stopped => walk.stop(file.as_str().to_owned()),
+                    }
+                    // A file named, there or not, may have a leftover from an
+                    // adoption that stopped halfway beside it: the walk below
+                    // a folder sees those, a named file is never walked.
+                    if named_file {
+                        walk.half_adopted(&source, file)?;
                     }
                 }
             }
