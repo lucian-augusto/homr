@@ -1,0 +1,771 @@
+//! The service against in-memory fakes: a repository given as its files, a
+//! file system given as what is at each path, a selection in memory.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use homr_kernel::{PackageName, ProfileName, RelPath};
+
+use super::*;
+use crate::domain::{
+    Entry, FileState, Listing, Observed, Placement, ReadyPlan, Scan, SkipReason, Skipped, Target,
+};
+
+const HOME: &str = "/home/u";
+const REPO: &str = "/home/u/dotfiles";
+
+fn name(s: &str) -> PackageName {
+    PackageName::new(s).unwrap()
+}
+
+fn rel(s: &str) -> RelPath {
+    RelPath::new(s).unwrap()
+}
+
+// --- Fakes ----------------------------------------------------------------
+
+/// The repository: its files, by path from its root.
+struct FakeSource {
+    manifest: Manifest,
+    files: Vec<String>,
+}
+
+impl FakeSource {
+    /// Everything below `dir` ("" for the root), as paths relative to it.
+    fn below(&self, dir: &str) -> Vec<String> {
+        self.files
+            .iter()
+            .filter_map(|f| {
+                if dir.is_empty() {
+                    Some(f.clone())
+                } else {
+                    f.strip_prefix(&format!("{dir}/")).map(str::to_owned)
+                }
+            })
+            .collect()
+    }
+}
+
+impl PackageSource for FakeSource {
+    fn manifest(&self) -> Result<Manifest, PackagesError> {
+        Ok(self.manifest.clone())
+    }
+
+    fn entries(&self, dir: Option<&RelPath>) -> Result<Vec<Entry>, PackagesError> {
+        let mut entries: BTreeMap<String, bool> = BTreeMap::new();
+        for path in self.below(dir.map_or("", RelPath::as_str)) {
+            let (first, rest) = path.split_once('/').unwrap_or((&path, ""));
+            *entries.entry(first.to_owned()).or_default() |= !rest.is_empty();
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(name, is_dir)| Entry { name, is_dir })
+            .collect())
+    }
+
+    fn files(&self, spec: &PackageSpec) -> Result<Listing, PackagesError> {
+        let root = spec.source.as_ref().map_or("", RelPath::as_str);
+        let all = self.below(root);
+        let Some(named) = &spec.files else {
+            return Ok(Listing {
+                files: all.iter().map(|f| rel(f)).collect(),
+                skipped: Vec::new(),
+            });
+        };
+        let mut listing = Listing::default();
+        for entry in named {
+            let e = entry.as_str();
+            let found: Vec<&String> = all
+                .iter()
+                .filter(|f| *f == e || f.starts_with(&format!("{e}/")))
+                .collect();
+            if found.is_empty() {
+                listing.skipped.push(Skipped {
+                    path: e.to_owned(),
+                    reason: SkipReason::NotFound,
+                });
+            }
+            listing.files.extend(found.into_iter().map(|f| rel(f)));
+        }
+        Ok(listing)
+    }
+}
+
+/// The file system: what is at each path. A path above one of them is a
+/// directory; anything else, nothing.
+struct FakeFs {
+    world: Mutex<BTreeMap<PathBuf, Observed>>,
+    /// What was done, in order: `link <target>`, `remove <target>`.
+    done: Mutex<Vec<String>>,
+    /// Make `apply` fail after its first change.
+    fail_apply: bool,
+    scan_complete: bool,
+}
+
+impl FakeFs {
+    fn new(world: &[(&str, Observed)]) -> Self {
+        Self {
+            world: Mutex::new(world.iter().map(|(p, o)| (p.into(), o.clone())).collect()),
+            done: Mutex::new(Vec::new()),
+            fail_apply: false,
+            scan_complete: true,
+        }
+    }
+
+    fn done(&self) -> Vec<String> {
+        self.done.lock().unwrap().clone()
+    }
+}
+
+fn link_to(dest: &str) -> Observed {
+    Observed::Link {
+        dest: dest.into(),
+        hops: vec![dest.into()],
+        resolved: Some(dest.into()),
+        resolved_is_dir: false,
+    }
+}
+
+fn dangling(dest: &str) -> Observed {
+    Observed::Link {
+        dest: dest.into(),
+        hops: vec![dest.into()],
+        resolved: None,
+        resolved_is_dir: false,
+    }
+}
+
+impl TargetFs for FakeFs {
+    fn context(&self) -> Result<PlanContext, PackagesError> {
+        Ok(PlanContext {
+            home: HOME.into(),
+            repo: REPO.into(),
+        })
+    }
+
+    fn observe(&self, path: &Path) -> Observed {
+        let world = self.world.lock().unwrap();
+        if let Some(o) = world.get(path) {
+            return o.clone();
+        }
+        if Path::new(HOME).starts_with(path) || world.keys().any(|k| k.starts_with(path)) {
+            return Observed::Dir;
+        }
+        Observed::Missing
+    }
+
+    fn links_below(&self, dir: &Path) -> Result<Scan, PackagesError> {
+        let world = self.world.lock().unwrap();
+        Ok(Scan {
+            links: world
+                .iter()
+                .filter(|(p, o)| p.starts_with(dir) && matches!(o, Observed::Link { .. }))
+                .map(|(p, _)| p.clone())
+                .collect(),
+            complete: self.scan_complete,
+        })
+    }
+
+    fn apply(&self, plan: &ReadyPlan) -> Result<(), PackagesError> {
+        let changes: Vec<_> = plan.steps().iter().filter(|s| s.changes()).collect();
+        for (i, step) in changes.iter().enumerate() {
+            let p = step.placement();
+            if self.fail_apply && i == 1 {
+                return Err(PackagesError::PartlyApplied {
+                    done: 1,
+                    total: changes.len(),
+                    cause: Box::new(PackagesError::changed(&p.target)),
+                });
+            }
+            self.world
+                .lock()
+                .unwrap()
+                .insert(p.target.clone(), link_to(p.source.to_str().unwrap()));
+            self.done
+                .lock()
+                .unwrap()
+                .push(format!("link {}", p.target.display()));
+        }
+        Ok(())
+    }
+
+    fn remove(&self, links: &[Placement]) -> Result<(), PackagesError> {
+        for p in links {
+            self.world.lock().unwrap().remove(&p.target);
+            self.done
+                .lock()
+                .unwrap()
+                .push(format!("remove {}", p.target.display()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeStore {
+    selection: Mutex<Selection>,
+    saves: Mutex<usize>,
+}
+
+impl FakeStore {
+    fn with(active: &[&str]) -> Self {
+        let store = Self::default();
+        store.selection.lock().unwrap().active = active.iter().map(|n| name(n)).collect();
+        store
+    }
+
+    fn get(&self) -> Selection {
+        self.selection.lock().unwrap().clone()
+    }
+
+    fn saves(&self) -> usize {
+        *self.saves.lock().unwrap()
+    }
+}
+
+impl SelectionStore for FakeStore {
+    fn load(&self) -> Result<Selection, PackagesError> {
+        Ok(self.get())
+    }
+
+    fn save(&self, selection: &Selection) -> Result<(), PackagesError> {
+        *self.selection.lock().unwrap() = selection.clone();
+        *self.saves.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
+// --- Setup ----------------------------------------------------------------
+
+struct World {
+    service: PackagesService,
+    fs: Arc<FakeFs>,
+    store: Arc<FakeStore>,
+}
+
+fn world(manifest: Manifest, files: &[&str], fs: FakeFs, store: FakeStore) -> World {
+    world_on(Os::Linux, manifest, files, fs, store)
+}
+
+fn world_on(os: Os, manifest: Manifest, files: &[&str], fs: FakeFs, store: FakeStore) -> World {
+    let source = Arc::new(FakeSource {
+        manifest,
+        files: files.iter().map(|f| (*f).to_owned()).collect(),
+    });
+    let fs = Arc::new(fs);
+    let store = Arc::new(store);
+    World {
+        service: PackagesService::new(source, fs.clone(), store.clone(), os),
+        fs,
+        store,
+    }
+}
+
+fn manifest(declared: Vec<(&str, PackageSpec)>, profiles: Vec<(&str, Vec<&str>)>) -> Manifest {
+    Manifest::new(
+        Vec::new(),
+        declared
+            .into_iter()
+            .map(|(n, spec)| (name(n), spec))
+            .collect(),
+        profiles
+            .into_iter()
+            .map(|(p, names)| {
+                (
+                    ProfileName::new(p).unwrap(),
+                    names.into_iter().map(name).collect(),
+                )
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn declared(n: &str, source: Option<&str>, files: Option<Vec<&str>>, target: &str) -> PackageSpec {
+    PackageSpec {
+        source: source.map(rel),
+        files: files.map(|f| f.into_iter().map(rel).collect()),
+        target: Target::parse(target).unwrap(),
+        ..PackageSpec::implicit(&name(n))
+    }
+}
+
+fn link_request(names: &[&str]) -> LinkRequest {
+    LinkRequest {
+        packages: names.iter().map(|n| name(n)).collect(),
+        policy: ConflictPolicy::Refuse,
+        dry_run: false,
+    }
+}
+
+fn unlink_request(names: &[&str]) -> UnlinkRequest {
+    UnlinkRequest {
+        packages: names.iter().map(|n| name(n)).collect(),
+        dry_run: false,
+    }
+}
+
+fn names(set: &BTreeSet<PackageName>) -> Vec<&str> {
+    set.iter().map(PackageName::as_str).collect()
+}
+
+const KITTY_CONF: &str = "/home/u/.config/kitty/kitty.conf";
+const KITTY_SRC: &str = "/home/u/dotfiles/kitty/kitty.conf";
+
+// --- Browsing -------------------------------------------------------------
+
+#[test]
+fn the_overview_shows_each_package_its_files_and_the_selection() {
+    let m = manifest(
+        vec![("zsh", declared("zsh", Some("zsh"), None, "~"))],
+        vec![],
+    );
+    let w = world(
+        m,
+        &["kitty/kitty.conf", "zsh/.zshrc", "README.md"],
+        FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
+        FakeStore::with(&["kitty"]),
+    );
+    let overview = w.service.overview(&[]).unwrap();
+    let got: Vec<_> = overview
+        .packages
+        .iter()
+        .map(|p| (p.name.as_str(), p.active, p.files.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("kitty", true, vec![(rel("kitty.conf"), FileState::Linked)]),
+            ("zsh", false, vec![(rel(".zshrc"), FileState::Missing)]),
+        ]
+    );
+    assert!(overview.warnings.is_empty(), "{:?}", overview.warnings);
+
+    let only = w.service.overview(&[name("zsh")]).unwrap();
+    assert_eq!(only.packages.len(), 1);
+    assert!(matches!(
+        w.service.overview(&[name("vim")]),
+        Err(PackagesError::UnknownPackage(n)) if n.as_str() == "vim"
+    ));
+}
+
+#[test]
+fn directories_that_are_not_packages_are_reported() {
+    let m = manifest(
+        vec![(
+            "nvim",
+            declared("nvim", Some("nvim/lua"), None, "~/.config/nvim/lua"),
+        )],
+        vec![],
+    );
+    let w = world(
+        m,
+        &[
+            "nvim/lua/init.lua",
+            "bad name/x",
+            ".github/ci.yml",
+            "kitty/kitty.conf",
+        ],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let warnings = w.service.overview(&[]).unwrap().warnings;
+    let said: Vec<String> = warnings.iter().map(Warning::describe).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said[0].starts_with("bad name/ is not a package"),
+        "{said:?}"
+    );
+    assert!(said[1].starts_with("nvim/ is not a package"), "{said:?}");
+}
+
+// --- Issue #7: names in the manifest match exactly -------------------------
+
+#[test]
+fn a_source_in_another_case_is_refused_naming_the_real_one() {
+    let m = manifest(
+        vec![(
+            "term",
+            declared("term", Some("Kitty"), None, "~/.config/kitty"),
+        )],
+        vec![],
+    );
+    let w = world(
+        m,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let err = w.service.overview(&[]).unwrap_err();
+    assert!(
+        matches!(&err, PackagesError::WrongCase { what: "source", real, .. } if real == "kitty"),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains(r#"did you mean "kitty"?"#),
+        "{err}"
+    );
+    // Every command loads the repository the same way.
+    assert!(w.service.link(&link_request(&["term"])).is_err());
+    assert_eq!(w.fs.done(), Vec::<String>::new());
+}
+
+#[test]
+fn a_source_in_its_own_case_is_taken() {
+    let m = manifest(
+        vec![(
+            "term",
+            declared("term", Some("kitty"), None, "~/.config/kitty"),
+        )],
+        vec![],
+    );
+    let w = world(
+        m,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let overview = w.service.overview(&[]).unwrap();
+    assert_eq!(
+        overview
+            .packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["term"]
+    );
+}
+
+#[test]
+fn a_file_in_another_case_is_refused_and_a_missing_one_skipped() {
+    let wrong = manifest(
+        vec![(
+            "zsh",
+            declared("zsh", Some("zsh"), Some(vec![".ZSHRC"]), "~"),
+        )],
+        vec![],
+    );
+    let w = world(
+        wrong,
+        &["zsh/.zshrc"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    assert!(matches!(
+        w.service.overview(&[]),
+        Err(PackagesError::WrongCase { what: "file", real, .. }) if real == "zsh/.zshrc"
+    ));
+
+    let missing = manifest(
+        vec![(
+            "zsh",
+            declared("zsh", Some("zsh"), Some(vec![".zshenv"]), "~"),
+        )],
+        vec![],
+    );
+    let w = world(
+        missing,
+        &["zsh/.zshrc"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let zsh = &w.service.overview(&[]).unwrap().packages[0];
+    assert_eq!(zsh.skipped[0].reason, SkipReason::NotFound);
+}
+
+// --- Linking --------------------------------------------------------------
+
+#[test]
+fn linking_makes_the_links_and_selects_the_package() {
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let report = w.service.link(&link_request(&["kitty"])).unwrap();
+    assert_eq!(report.outcome, Outcome::Applied);
+    assert_eq!(w.fs.done(), [format!("link {KITTY_CONF}")]);
+    assert_eq!(names(&w.store.get().active), ["kitty"]);
+}
+
+#[test]
+fn a_conflict_or_a_dry_run_changes_nothing() {
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[(KITTY_CONF, Observed::File)]),
+        FakeStore::default(),
+    );
+    let report = w.service.link(&link_request(&["kitty"])).unwrap();
+    assert_eq!(report.outcome, Outcome::Refused);
+    assert_eq!(report.plan.conflicts().len(), 1);
+
+    let dry = LinkRequest {
+        policy: ConflictPolicy::Backup,
+        dry_run: true,
+        ..link_request(&["kitty"])
+    };
+    let report = w.service.link(&dry).unwrap();
+    assert_eq!(report.outcome, Outcome::DryRun);
+    assert!(report.plan.conflicts().is_empty());
+
+    assert_eq!(w.fs.done(), Vec::<String>::new());
+    assert_eq!(w.store.saves(), 0);
+}
+
+#[test]
+fn a_package_for_another_system_or_unknown_is_refused() {
+    let m = manifest(
+        vec![(
+            "aerospace",
+            PackageSpec {
+                os: vec![Os::MacOs],
+                ..declared("aerospace", Some("aerospace"), None, "~/.config/aerospace")
+            },
+        )],
+        vec![],
+    );
+    let w = world(
+        m,
+        &["aerospace/aerospace.toml"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let err = w.service.link(&link_request(&["aerospace"])).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "package aerospace is only for macos, and this is linux"
+    );
+    assert!(matches!(
+        w.service.link(&link_request(&["vim"])),
+        Err(PackagesError::UnknownPackage(_))
+    ));
+    assert_eq!(w.store.saves(), 0);
+}
+
+#[test]
+fn a_failure_while_applying_leaves_the_selection_unchanged() {
+    let mut fs = FakeFs::new(&[]);
+    fs.fail_apply = true;
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf", "kitty/theme.conf"],
+        fs,
+        FakeStore::default(),
+    );
+    let err = w.service.link(&link_request(&["kitty"])).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PackagesError::PartlyApplied {
+                done: 1,
+                total: 2,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(w.store.saves(), 0);
+}
+
+// --- Unlinking, and issue #9: links of deleted files -----------------------
+
+#[test]
+fn unlinking_removes_the_links_and_deselects_the_package() {
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
+        FakeStore::with(&["kitty", "zsh"]),
+    );
+    let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
+    assert_eq!(report.outcome, Outcome::Applied);
+    assert_eq!(w.fs.done(), [format!("remove {KITTY_CONF}")]);
+    assert_eq!(names(&w.store.get().active), ["zsh"]);
+}
+
+#[test]
+fn unlinking_finds_the_links_of_files_deleted_from_the_repository() {
+    // `old.conf` left the repository; its link dangles. Next to it: a
+    // dangling link to somewhere else, and the user's own live link.
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[
+            (KITTY_CONF, link_to(KITTY_SRC)),
+            (
+                "/home/u/.config/kitty/old.conf",
+                dangling("/home/u/dotfiles/kitty/old.conf"),
+            ),
+            ("/home/u/.config/kitty/gone", dangling("/elsewhere/gone")),
+            ("/home/u/.config/kitty/mine", link_to("/home/u/notes/mine")),
+        ]),
+        FakeStore::with(&["kitty"]),
+    );
+    let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
+    let removed: Vec<&str> = report.plan.remove.iter().map(|p| p.rel.as_str()).collect();
+    assert_eq!(removed, ["kitty.conf", "old.conf"]);
+    // Neither of the others is the package's, nor reported as in its way.
+    assert!(report.plan.left.is_empty(), "{:?}", report.plan.left);
+    assert_eq!(
+        w.fs.done(),
+        [
+            format!("remove {KITTY_CONF}"),
+            "remove /home/u/.config/kitty/old.conf".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn a_scan_that_stopped_early_is_reported() {
+    let mut fs = FakeFs::new(&[]);
+    fs.scan_complete = false;
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf"],
+        fs,
+        FakeStore::default(),
+    );
+    let dry = UnlinkRequest {
+        dry_run: true,
+        ..unlink_request(&["kitty"])
+    };
+    let report = w.service.unlink(&dry).unwrap();
+    assert_eq!(report.outcome, Outcome::DryRun);
+    assert_eq!(
+        report.warnings,
+        [Warning::ScanIncomplete {
+            dir: "/home/u/.config/kitty".into()
+        }]
+    );
+    assert_eq!(w.store.saves(), 0);
+}
+
+// --- Apply: the selection, or a profile ------------------------------------
+
+fn apply_request(profile: Option<&str>) -> ApplyRequest {
+    ApplyRequest {
+        profile: profile.map(|p| ProfileName::new(p).unwrap()),
+        policy: ConflictPolicy::Refuse,
+        dry_run: false,
+    }
+}
+
+fn mac_only(n: &str) -> PackageSpec {
+    PackageSpec {
+        os: vec![Os::MacOs],
+        ..PackageSpec::implicit(&name(n))
+    }
+}
+
+#[test]
+fn apply_links_the_selection_leaving_out_what_cannot_be_linked() {
+    let m = manifest(vec![("aerospace", mac_only("aerospace"))], vec![]);
+    let w = world(
+        m,
+        &["kitty/kitty.conf", "aerospace/aerospace.toml"],
+        FakeFs::new(&[]),
+        FakeStore::with(&["kitty", "aerospace", "vanished"]),
+    );
+    let report = w.service.apply(&apply_request(None)).unwrap();
+    assert_eq!(report.outcome, Outcome::Applied);
+    assert_eq!(w.fs.done(), [format!("link {KITTY_CONF}")]);
+    assert_eq!(
+        report.warnings,
+        [
+            Warning::OtherOs {
+                package: name("aerospace"),
+                only: "macos".into()
+            },
+            Warning::Gone(name("vanished")),
+        ]
+    );
+    // The selection is the user's: apply doesn't trim it.
+    assert_eq!(
+        names(&w.store.get().active),
+        ["aerospace", "kitty", "vanished"]
+    );
+}
+
+#[test]
+fn apply_with_a_profile_makes_it_the_selection() {
+    let m = manifest(
+        vec![("aerospace", mac_only("aerospace"))],
+        vec![("desk", vec!["kitty", "aerospace"])],
+    );
+    let w = world_on(
+        Os::Linux,
+        m,
+        &["kitty/kitty.conf", "aerospace/aerospace.toml", "zsh/.zshrc"],
+        FakeFs::new(&[]),
+        FakeStore::with(&["zsh"]),
+    );
+    let report = w.service.apply(&apply_request(Some("desk"))).unwrap();
+    assert_eq!(report.outcome, Outcome::Applied);
+    let selection = w.store.get();
+    assert_eq!(names(&selection.active), ["kitty"]);
+    assert_eq!(selection.profile.unwrap().as_str(), "desk");
+}
+
+#[test]
+fn apply_refuses_an_unknown_profile_or_one_naming_an_unknown_package() {
+    let m = manifest(vec![], vec![("desk", vec!["kitty", "vim"])]);
+    let w = world(
+        m,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    assert!(matches!(
+        w.service.apply(&apply_request(Some("work"))),
+        Err(PackagesError::UnknownProfile(_))
+    ));
+    assert!(matches!(
+        w.service.apply(&apply_request(Some("desk"))),
+        Err(PackagesError::ProfileNamesUnknownPackage { package, .. }) if package.as_str() == "vim"
+    ));
+    assert_eq!(w.fs.done(), Vec::<String>::new());
+}
+
+#[test]
+fn profiles_are_the_manifests() {
+    let m = manifest(vec![], vec![("desk", vec!["kitty"])]);
+    let w = world(
+        m,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let profiles = w.service.profiles().unwrap();
+    assert_eq!(
+        profiles.keys().map(ProfileName::as_str).collect::<Vec<_>>(),
+        ["desk"]
+    );
+}
+
+#[test]
+fn unlinking_leaves_a_live_link_to_a_file_the_package_does_not_list() {
+    // The package takes only `a`; the user linked `b` from the same folder
+    // by hand. Only a dangling link names a deleted file.
+    let m = manifest(
+        vec![(
+            "tools",
+            declared("tools", Some("tools"), Some(vec!["a"]), "~/bin"),
+        )],
+        vec![],
+    );
+    let w = world(
+        m,
+        &["tools/a", "tools/b"],
+        FakeFs::new(&[
+            ("/home/u/bin/a", link_to("/home/u/dotfiles/tools/a")),
+            ("/home/u/bin/b", link_to("/home/u/dotfiles/tools/b")),
+        ]),
+        FakeStore::with(&["tools"]),
+    );
+    let report = w.service.unlink(&unlink_request(&["tools"])).unwrap();
+    assert_eq!(w.fs.done(), ["remove /home/u/bin/a"]);
+    assert!(report.plan.left.is_empty());
+}

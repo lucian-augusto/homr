@@ -1,0 +1,46 @@
+//! What a command tells the user without stopping.
+
+use homr_kernel::{PackageName, text};
+
+/// Something worth saying that doesn't stop the command. Text from outside
+/// homr is kept as found: print it with [`Warning::describe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Warning {
+    /// A top-level directory whose name can't be a package's.
+    InvalidName { dir: String, reason: String },
+    /// A top-level directory that a declared package of the same name, with
+    /// another source, keeps from being a package.
+    Shadowed { dir: String, by: PackageName },
+    /// A package the manifest limits to other systems, left out.
+    OtherOs { package: PackageName, only: String },
+    /// A package this machine had selected, no longer in the repository.
+    Gone(PackageName),
+    /// The scan for links to deleted files stopped at its limits: links
+    /// further down weren't looked at.
+    ScanIncomplete { dir: String },
+}
+
+impl Warning {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::InvalidName { dir, reason } => {
+                format!("{}/ is not a package: {reason}", text::plain(dir))
+            }
+            Self::Shadowed { dir, by } => format!(
+                "{}/ is not a package: the declared package {by} has its name and another source",
+                text::plain(dir)
+            ),
+            Self::OtherOs { package, only } => {
+                format!("{package} left out: it is only for {only}")
+            }
+            Self::Gone(package) => {
+                format!("{package} was selected here, but the repository no longer has it")
+            }
+            Self::ScanIncomplete { dir } => format!(
+                "couldn't look everywhere below {} for links to deleted files: \
+                 the walk hit its limit",
+                text::plain(dir)
+            ),
+        }
+    }
+}
