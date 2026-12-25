@@ -1,0 +1,333 @@
+# homr — architecture
+
+> Keep your dotfiles in one git repository and link the ones you want into place.
+
+A dotfiles manager for the terminal: `stow`'s linking, some of `chezmoi`'s per-machine customization,
+and the git chores (clone, pull, commit, push) wrapped so a dotfiles repository is one command away on
+a new machine. Rust, modular monolith, package-by-feature, hexagonal modules, after revu's design.
+
+## 1. Big picture
+
+```
+                     ┌──────────────────────────────────────────┐
+                     │  app  (library + binary `homr`)          │
+                     │  ├─ bootstrap.rs   composition root (DI) │
+                     │  ├─ config/        homr's own settings   │
+                     │  ├─ cli.rs         driving adapter (CLI) │
+                     │  ├─ commands/      one file per command  │
+                     │  └─ tui/           driving adapter (TUI, │
+                     │                    Phase 4)              │
+                     └───────┬─────────────────────┬────────────┘
+                             │ inbound ports       │
+          ┌──────────────────▼────────┐  ┌─────────▼────────────────┐
+          │ packages                  │  │ sync                     │
+          │  domain/  manifest, plan, │  │  domain/  remote URL,    │
+          │           selection       │  │           status,secrets │
+          │  application/             │  │  application/            │
+          │  port/                    │  │  port/                   │
+          │  adapter/fs               │  │  adapter/git_cli         │
+          └─────────┬─────────────────┘  └─────────┬────────────────┘
+                    │                              │
+             the file system                 the `git` program
+          ┌───────────────────────────────────────────────────────┐
+          │ kernel  (shared value objects + the text filter)      │ ← every crate
+          └───────────────────────────────────────────────────────┘
+```
+
+Features are hexagons and never depend on each other. `kernel` is a library: no domain, no ports,
+no I/O. Only `app` sees every feature; it wires them and runs the commands that need both (`refresh`
+pulls with `sync`, then relinks with `packages`).
+
+### Why a Cargo workspace?
+
+Each module is its own crate, so **the compiler enforces module boundaries**. `packages` can't call
+git and `sync` can't touch your home directory: neither lists the other, and neither has the other's
+adapters.
+
+### Why no async?
+
+revu talks to GitHub over HTTP; homr reads and writes local files and runs `git`. Nothing waits on
+the network but git, which runs as a child process. Ports are plain `Send + Sync` traits; the TUI
+(Phase 4) runs commands on a worker thread rather than an async runtime.
+
+## 2. Crates
+
+```
+crates/
+├── app/            composition root + CLI (and later TUI): the only crate that sees every feature
+├── packages/       feature: packages, the manifest, link plans, the machine's selection
+├── sync/           feature: the repository's git chores
+└── shared/
+    └── kernel/     shared value objects; the filter for untrusted text
+```
+
+| Crate | Kind | Who may use it | Responsibility |
+|---|---|---|---|
+| `homr-kernel` | shared library | every crate, `domain/` included | `PackageName`, `ProfileName`, `RelPath` (a relative path that can't climb out: no `..`, no root, no empty part). Each is checked when built. `text::plain`, the filter every crate uses before printing text from the repository or from git. No I/O. |
+| `homr-packages` | feature | `app` | Finding packages (implicit and declared, limited by OS) in the repository, the repository's manifest (`homr.toml`), planning and applying links (conflicts, backups, adoption), unlinking, status, and the machine's selection of active packages and profile. |
+| `homr-sync` | feature | `app` | `git init` / `clone`, the `origin` remote, status (branch, ahead/behind, changes), fast-forward pull, and push (stage, scan for secrets, commit, push). |
+| `homr` (app) | composition root + UI | nobody | homr's config, DI wiring, the command line, output. A library, so tests can drive it whole; the binary only reads the command line and calls it. |
+
+## 3. Inside a feature module (hexagonal)
+
+```
+crates/<feature>/src/
+├── lib.rs
+├── domain/          business rules: pure data + invariants (no I/O)
+├── application/     use cases: implement inbound ports, call outbound ones; no rules of their own
+├── port/
+│   ├── inbound/     what the feature offers, one contract per file
+│   └── outbound/    what it needs from the world, one contract per file
+└── adapter/
+    └── <system>/    one folder per external system; one file per outbound port; private DTOs
+```
+
+Rules (as in revu):
+
+1. `domain` depends on `kernel` and std only. No serde, no `std::fs`, no `std::process`.
+2. `application` depends on `domain` + `port`. A decision (is this a conflict? may this file be
+   adopted? is this a secret?) belongs in `domain`.
+3. `port` holds `Send + Sync` traits over domain types; `inbound/` and `outbound/` re-export them.
+4. `adapter` maps the outside world (TOML DTOs, `std::fs` metadata, `git` output) into domain types;
+   DTOs never leave it.
+5. Services receive dependencies through the constructor as `Arc<dyn OutboundPort>`; the CLI
+   receives `Arc<dyn InboundPort>`. **No service locator, no global state.**
+6. Each feature has its own error enum (`thiserror`). Only the binary uses `anyhow`.
+
+## 4. Principles, and where they apply
+
+| Principle / pattern | Where |
+|---|---|
+| **SRP** | Discovering packages, planning links and applying them are separate: `PackageSource`, `plan_link`, `TargetFs`. |
+| **OCP** | Templates (Phase 6) are a new kind of placement (render instead of link), not a change to the planner's conflict rules. A libgit2 backend would be a new `GitRepository` adapter. |
+| **LSP** | Any `TargetFs` (real, in-memory fake) is interchangeable; services are tested against fakes. |
+| **ISP** | `BrowsePackages`, `LinkPackages`, `ManageSelection` rather than one fat "DotfilesService". |
+| **DIP** | Services depend on port traits; the binary wires concrete adapters. |
+| Parse, don't validate | A `LinkPlan` with conflicts can't be applied: only `LinkPlan::ready()` gives a `ReadyPlan`, and only a `ReadyPlan` reaches `TargetFs`. A `RemoteUrl` can only be built by its checks. |
+| Functional core, imperative shell | The planner is a pure function of what the adapter observed (`Observed` per path); the service then applies the plan. |
+| Anti-corruption layer | `app/commands/refresh.rs` is the only place `sync` and `packages` meet, through their inbound ports. |
+
+## 5. Key domain concepts
+
+### Repository layout
+
+```
+~/dotfiles/                 the repository (homr's config says where)
+├── homr.toml               optional manifest
+├── nvim/                   a package: every top-level directory
+│   ├── init.lua            → ~/.config/nvim/init.lua
+│   └── lua/plugins.lua     → ~/.config/nvim/lua/plugins.lua
+└── zsh/                    target set to "~" in homr.toml
+    └── .zshrc              → ~/.zshrc
+```
+
+- **Package (implicit):** a top-level directory whose name is a valid `PackageName` (letters, digits,
+  `.`, `_`, `-`; not starting with `.` or `-`), unless the manifest ignores it. Hidden directories
+  (`.git`, `.config`) are never implicit packages. All of it goes to `~/.config/<package>`.
+- **Package (declared):** a `[packages.<name>]` table in the manifest. It can take its files from
+  anywhere in the repository (`source`, which may be hidden, or `"."` for the root), only some of them
+  (`files`), and send them anywhere in `$HOME` (`target`). A root package must list its `files`: the
+  whole repository is never linked.
+- **Target:** `"~"` or `"~/<relative path>"`, nothing else. An absolute path or one with `..` is
+  refused when the manifest is read, so a repository can't link files outside your home.
+- **OS:** a package can be limited to `os = ["linux"]` / `["macos"]`. On another system it is listed
+  as *not for this system*; `link` refuses it, and a profile that names it skips it.
+- **Manifest (`homr.toml`)**, all optional. A real repository (mixed layout, as many grow) reads:
+
+  ```
+  ~/dotfiles/
+  ├── .zshrc  starship.toml        loose files at the root
+  ├── .config/doom/                already laid out like $HOME
+  ├── kitty/  yazi/                one directory per app
+  ├── hypr/  waybar/               Linux only
+  └── scripts/  agents/            not configs at all
+  ```
+
+  ```toml
+  ignore = ["scripts", "agents"]          # top-level directories that aren't packages
+
+  [packages.zsh]
+  source = "."                            # the repository's root…
+  files  = [".zshrc"]                     # …but only this
+  target = "~"
+
+  [packages.starship]
+  source = "."
+  files  = ["starship.toml"]
+  target = "~/.config"
+
+  [packages.doom]
+  source = ".config/doom"                 # target defaults to ~/.config/doom
+
+  [packages.kitty]
+  ignore = ["*.bak"]                      # names below the package, `*` and `?` wildcards
+
+  [packages.hypr]
+  os = ["linux"]
+
+  [packages.waybar]
+  os = ["linux"]
+
+  [profiles.mac]
+  packages = ["zsh", "starship", "doom", "kitty", "yazi"]
+
+  [profiles.linux-desktop]
+  packages = ["zsh", "starship", "doom", "kitty", "yazi", "hypr", "waybar"]
+  ```
+
+  Unknown keys are refused, so a misspelt `targte` doesn't silently link into `~/.config`.
+  `.git`, `.DS_Store` and `homr.toml` are never linked.
+- **Scripts are never run.** A repository's setup scripts (installing Homebrew, `chsh`, `curl … | sh`)
+  are its own business: homr links files and nothing else. Opt-in hooks are a late phase, and always
+  ask first, showing the command (see the roadmap).
+
+### Linking
+
+- **One symlink per file**, never per directory. Directories on the way are created as real
+  directories. So an app that writes caches into its config directory writes into `~/.config`, not
+  into your repository, and a package can be linked next to files homr doesn't manage.
+  (stow "folds" whole directories; homr doesn't.)
+- Links are **absolute**, to the repository's canonical path.
+- **Plan, then apply.** `plan_link` sees what is at each target (`Observed`: missing, file,
+  directory, a link and where it points) and decides per file:
+
+  | At the target | Plan |
+  |---|---|
+  | nothing | link |
+  | a link to this file (absolute, or relative that resolves here, e.g. from stow) | already linked |
+  | a file, a directory, or a link elsewhere | **conflict** |
+  | a parent that is a file, or a link into the repository | **conflict** (can't be resolved by a flag) |
+
+- **Conflicts** stop the whole command before anything changes, and every one is listed. Two opt-in
+  ways out:
+  - `--backup` moves what is there to `$XDG_STATE_HOME/homr/backups/<UTC time>/<path under ~>`, then links.
+    Nothing is ever deleted.
+  - `--adopt` moves a **file** that is there into the repository, over the package's copy, then links
+    (stow's `--adopt`): `git diff` shows what changed. Directories and foreign links can't be adopted.
+- **Unlink** removes only links that point to the package's own file; anything else at the target is
+  left and reported. Directories that become empty are removed, up to the package's target, never
+  `$HOME` itself.
+- **Refresh** (`homr refresh`): note each active package's files, `git pull --ff-only`, link what is
+  new, and remove the links of files the pull deleted (they now dangle into the repository).
+
+### Selection and profiles
+
+- The **selection** is this machine's set of active packages and its profile, kept outside the
+  repository in `$XDG_STATE_HOME/homr/state.toml`. `link` adds to it, `unlink` removes from it,
+  `apply` links all of it.
+- A **profile** (from the manifest) is a named set of packages: `homr apply --profile work` links them
+  and makes them this machine's selection.
+
+### Later: variants and templates
+
+- **Variants** (Phase 5): `kitty.conf##os.macos`, `##os.linux`, `##host.<name>`,
+  `##profile.<name>`. The planner picks the best match per file for this machine and links it under
+  the plain name. Pure domain rule over `Facts { os, host, profile }`.
+- **Templates** (Phase 6): `*.tmpl` files rendered (not linked) with variables from the machine's
+  facts and a local, untracked `vars.toml`. Variables only: **no command execution, no file
+  includes, no environment lookups from inside a template** (chezmoi's `output` and `include` are
+  deliberately left out). Rendered files are written 0600 and tracked in state so `unlink` removes
+  only what homr wrote, and only if unchanged.
+
+## 6. Git
+
+homr runs the `git` you have, so your SSH agent, credential helper, signing and `~/.gitconfig` work as
+usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
+
+| Command | git |
+|---|---|
+| `homr init` | `git init --initial-branch=main` (and a starter `homr.toml`) |
+| `homr clone <url>` | `git clone --no-recurse-submodules --end-of-options <url> <path>` |
+| `homr remote [<url>]` | `git remote get-url origin` / `git remote add|set-url origin --end-of-options <url>` |
+| `homr status` | `git status --porcelain=v2 --branch -z --untracked-files=all` |
+| `homr refresh` | `git pull --ff-only --no-recurse-submodules` |
+| `homr push` | status → secret scan → `git add --all` → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
+
+## 7. Security design
+
+**What we protect.** Your home directory and what's in it (keys in `~/.ssh`, tokens in
+`~/.config/gh`, cloud credentials), and your dotfiles repository's remote, which is often public.
+
+**Who we don't trust.**
+- **The repository's contents.** Usually your own, but it may be cloned from someone else's, or a
+  pull may bring changes from another machine. File names, the manifest and symlinks inside it are
+  treated as input.
+- **Text from git and remotes.** A server's messages (`remote: …`) and file names reach your terminal.
+
+**Defences.**
+
+1. *Nothing outside `$HOME`.* Targets are `RelPath`s joined to `$HOME`: no absolute paths, no `..`,
+   checked when the manifest is read (kernel). Package names can't contain a separator.
+2. *Never write through a link we didn't expect.* Each directory on the way to a target is inspected
+   without following links; a parent that is a link into the repository is a conflict, so a folded
+   stow link can't make homr write into the repository. Links are created with `symlink(2)`, which
+   fails if anything appeared at the target since it was planned: no overwrite, ever.
+3. *Never delete your data.* Conflicts stop the command by default. `--backup` renames, `--adopt`
+   renames into the repository (in git's reach). `unlink` removes only a link whose target is the
+   package's file, checked again right before removing.
+4. *Links in the repository are not followed.* A symlink committed into a package
+   (`nvim/x -> /etc/passwd` or `-> ~/.ssh/id_ed25519`) is skipped and reported; walking never follows
+   one. Non-UTF-8 names, sockets and devices are skipped too.
+5. *Bounded input.* `homr.toml` and homr's own config are refused past 64 KiB; walking stops at
+   100,000 files or depth 64 per package.
+6. *git can't be pointed elsewhere.*
+   - Remote URLs are a `RemoteUrl`: `https://`, `ssh://`, `user@host:path`, `file://` or an absolute
+     path. `http://` and `git://` (no encryption) are refused, as are transport helpers (`ext::…`,
+     anything with `::`, which can run commands), a leading `-`, and **credentials inside a URL**
+     (`https://user:token@…` would be stored in plain text in `.git/config` and printed): use a
+     credential helper.
+   - URLs and paths go after `--end-of-options`; `-c protocol.ext.allow=never` on every call.
+   - git starts without the environment variables that redirect it (`GIT_DIR`, `GIT_WORK_TREE`,
+     `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, …): every `GIT_*` except an
+     allowlist for authentication and identity (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
+     `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, …). Always `-C <repository>`.
+   - No submodules are fetched (`--no-recurse-submodules`).
+   - Commit messages go on stdin (`--file=-`), never on the command line.
+7. *Secrets don't get pushed by accident.* Before `homr push` stages anything, each changed file is
+   checked by name (`id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`, `.env*`, `.netrc`,
+   `.git-credentials`, `hosts.yml` of gh, …) and its first 64 KiB by content (private-key headers,
+   GitHub, AWS, Slack, Anthropic and OpenAI token shapes). A finding stops the push and names the
+   file; `--allow-secret <path>` lets one through, by name.
+8. *Untrusted text is printed through `text::plain`*: control characters (escape sequences),
+   bidi controls, zero-width and tag characters are dropped from file names, package names from the
+   repository, and everything git prints. git's output is captured and filtered, never passed through;
+   prompts for passwords and passphrases go to the terminal directly, as git and ssh open it themselves.
+9. *State is private.* `~/.local/state/homr` is created 0700; backups keep their modes.
+
+**Not defended.** Someone who can already write to your home directory (they could edit `~/.zshrc`
+themselves); a race in which another process swaps a directory for a link between homr's check and
+its write (the window is one syscall; `openat`-style walking would close it, and may come later).
+
+## 8. Command line
+
+```
+homr init [--repo <path>]            create a repository and point homr at it
+homr clone <url> [--repo <path>]     clone yours, point homr at it
+homr remote [<url>]                  show or set origin
+homr list                            packages, whether active, linked or in conflict
+homr status [<pkg>…]                 each file's state, and the repository's
+homr link <pkg>… [--backup|--adopt] [--dry-run]
+homr unlink <pkg>… [--dry-run]
+homr apply [--profile <name>] [--backup|--adopt] [--dry-run]
+homr profiles                        the manifest's profiles
+homr refresh  (alias: pull)          pull, then relink active packages
+homr push [-m <msg>] [--allow-secret <path>]…   (alias: update)
+homr                                 the TUI picker (Phase 4); prints help until then
+```
+
+Global: `--repo <path>` (else `repo` in `~/.config/homr/config.toml`, else `~/dotfiles`).
+
+## 9. Testing
+
+- Domain: the planner, manifest rules, `RemoteUrl`, the secret scanner, selection — pure unit tests.
+- Services: against in-memory fakes of their ports.
+- Adapters: `adapter/fs` against a `tempfile` directory standing in for `$HOME` and the repository;
+  `adapter/git_cli` against real `git` with a local bare repository as `origin` (no network), with
+  `-c` overrides for identity, signing and hooks so a developer's global config doesn't leak in.
+- App: the `homr` binary run with `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` pointing into a
+  temporary directory.
+
+## 10. Platforms
+
+macOS and Linux. Windows symlinks need Developer Mode or admin rights; it is not supported yet
+(`TargetFs` returns `Unsupported`), and would arrive as a copy-based adapter.
