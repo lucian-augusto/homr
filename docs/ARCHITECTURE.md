@@ -210,8 +210,11 @@ Rules (as in revu):
   The planner works on **real paths**. Walking from `$HOME` to a target, it follows a parent that is
   a link to a directory (your own layout: a `~/.config` kept on another disk) and keeps track of
   where it really is. A link is followed only if no hop of it is in the repository: the adapter
-  reports every hop as a *real* path (its directory canonical, so a hop written through another link,
-  or with `..`, still shows where it is), and the planner also reads the link's own text. Otherwise a repository could
+  reports every hop as a *real* path: each destination, and the real place of every link met in
+  the middle of one (the repository's directory `d` swapped for a link shows as `<repo>/d`, though
+  the link reads `~/code/dotfiles/d/foo` and ends outside), its directory canonical and `..`
+  resolved. The adapter walks one path part at a time to find them. The planner also reads the link's
+  own text. Otherwise a repository could
   turn a file homr linked (`~/.config/foo -> <repo>/foo`) into a link to a directory anywhere, and
   choose where homr writes. Every check against the repository uses the real path: a target written
   as `~/code/dotfiles/x`, with `~/code` linked to the repository's parent, is inside it; a target
