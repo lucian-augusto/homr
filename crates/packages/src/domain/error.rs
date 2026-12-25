@@ -45,16 +45,6 @@ pub enum PackagesError {
         written: String,
         real: String,
     },
-    /// A selected package's folder is now a declared package's source, with
-    /// the same target: the links there are that package's now.
-    #[error(
-        "{package} is no package now: its folder and target are package {by}'s, \
-         and so are the links there; unlink {by} instead"
-    )]
-    TakenOver {
-        package: PackageName,
-        by: PackageName,
-    },
     #[error("{0}")]
     Invalid(#[from] KernelError),
     #[error("state file: {0}")]

@@ -15,8 +15,19 @@ pub enum Warning {
     Shadowed { dir: String, by: PackageName },
     /// A package the manifest limits to other systems, left out.
     OtherOs { package: PackageName, only: String },
-    /// A package this machine had selected, no longer in the repository.
-    Gone(PackageName),
+    /// A package this machine had selected is no package now, for this
+    /// reason.
+    Gone {
+        package: PackageName,
+        absence: Absence,
+    },
+    /// A selected package's folder is now a declared package's source, with
+    /// the same target: the links there are that package's. Unlinking the
+    /// old name left them, and only dropped it from the selection.
+    TakenOver {
+        package: PackageName,
+        by: PackageName,
+    },
     /// A selected package that is no package now was unlinked: its links
     /// were looked for only where an undeclared package goes, `dir`.
     GoneUnlinked {
@@ -46,9 +57,18 @@ impl Warning {
             Self::OtherOs { package, only } => {
                 format!("{package} left out: it is only for {only}")
             }
-            Self::Gone(package) => format!(
-                "{package} was selected here, but the repository no longer has it: \
-                 unlink it to remove its links and drop it"
+            Self::Gone { package, absence } => {
+                let why = match absence {
+                    Absence::Missing => "the repository no longer has it".to_owned(),
+                    Absence::Ignored => "homr.toml ignores its folder".to_owned(),
+                    Absence::Claimed(by) => format!("its folder is package {by}'s source"),
+                };
+                format!("{package} was selected here, but {why}: unlink {package} to drop it")
+            }
+            Self::TakenOver { package, by } => format!(
+                "{package} is no package now: its folder and target are package {by}'s, and so \
+                 are the links there; they were left as they are, and {package} was dropped \
+                 from this machine's selection"
             ),
             Self::GoneUnlinked {
                 package,

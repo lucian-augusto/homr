@@ -182,7 +182,10 @@ impl PackagesService {
         let mut wanted = BTreeSet::new();
         for name in names {
             match loaded.specs.get(&name) {
-                None => warnings.push(Warning::Gone(name)),
+                None => warnings.push(Warning::Gone {
+                    absence: loaded.manifest.absence(&name, &loaded.top_dirs),
+                    package: name,
+                }),
                 Some(spec) if !spec.is_for(self.os) => warnings.push(Warning::OtherOs {
                     package: name,
                     only: spec.os_list(),
@@ -321,10 +324,13 @@ impl LinkPackages for PackagesService {
                     if let Absence::Claimed(by) = &why {
                         let theirs = &loaded.specs[by];
                         if theirs.source == implicit.source && theirs.target == implicit.target {
-                            return Err(PackagesError::TakenOver {
+                            // Same folder, same target: the links there are `by`'s
+                            // now. Leave them; the name is only dropped.
+                            warnings.push(Warning::TakenOver {
                                 package: name.clone(),
                                 by: by.clone(),
                             });
+                            continue;
                         }
                     }
                     let files = match why {
