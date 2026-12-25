@@ -358,6 +358,63 @@ fn a_parent_link_with_any_hop_in_the_repo_is_not_followed() {
     }
 }
 
+/// Review of #8, round 2, finding 1: `~/code -> /data/code`, the repository
+/// at `/data/code/dotfiles`. The user linked `~/.config/foo` by hand to
+/// `~/code/dotfiles/foo`; a pull made `foo` a link to `/data/shared`. Hops
+/// are real paths, so the first is `/data/code/dotfiles/foo`: in the
+/// repository, however the link was written.
+#[test]
+fn a_parent_link_written_through_another_link_into_the_repo_is_not_followed() {
+    let repo_ctx = ctx_at("/data/code/dotfiles");
+    let parent = Observed::Link {
+        dest: "/home/u/code/dotfiles/foo".into(),
+        hops: vec!["/data/code/dotfiles/foo".into(), "/data/shared".into()],
+        resolved: Some("/data/shared".into()),
+        resolved_is_dir: true,
+    };
+    let p = pkg_to("x", "~/.config/foo", &repo_ctx, &["a"]);
+    for policy in POLICIES {
+        let w = world(vec![("/home/u/.config/foo", parent.clone())]);
+        let plan = plan_link(std::slice::from_ref(&p), &repo_ctx, policy, w);
+        assert!(
+            matches!(kinds(&plan)[..], [ConflictKind::BlockedParent { .. }]),
+            "{policy:?}: {:?}",
+            plan.conflicts()
+        );
+    }
+}
+
+/// A hop in the middle of a chain can be another package's target: B's way
+/// goes `~/.config/alt -> /data/mid -> /data/final`, and A places a file at
+/// `/data/mid` (through `~/.config/real -> /data`). Moving `/data/mid` aside
+/// for A would cut B's way; only the hops show it.
+#[test]
+fn a_hop_that_is_another_packages_target_clashes() {
+    let w = world(vec![
+        ("/home/u/.config/real", dir_link("/data")),
+        (
+            "/home/u/.config/alt",
+            Observed::Link {
+                dest: "/data/mid".into(),
+                hops: vec!["/data/mid".into(), "/data/final".into()],
+                resolved: Some("/data/final".into()),
+                resolved_is_dir: true,
+            },
+        ),
+    ]);
+    let a = || pkg_to("a", "~/.config/real", &ctx(), &["mid"]);
+    let b = || pkg_to("b", "~/.config/alt", &ctx(), &["bar"]);
+    for order in [[a(), b()], [b(), a()]] {
+        let plan = plan_link(&order, &ctx(), ConflictPolicy::Backup, &w);
+        assert!(
+            matches!(plan.conflicts(), [c] if c.placement.package.as_str() == "b"
+                && matches!(&c.kind, ConflictKind::NestedTarget { at, .. } if at == Path::new("/data/mid"))),
+            "{:?}",
+            plan.conflicts()
+        );
+    }
+}
+
 // --- The repository itself ----------------------------------------------
 
 #[test]
@@ -405,12 +462,15 @@ fn a_target_that_holds_the_repo_is_refused() {
         assert!(!kinds(&plan)[0].resolvable());
     }
 
-    // Through a link above it, too: `~/p -> /data` holds `/data/dotfiles`.
-    let repo_ctx = ctx_at("/data/dotfiles");
+    // Through a link above it, too: `~/p -> /data`, a file named `sub`,
+    // and the repository at `/data/sub/dotfiles`.
+    let repo_ctx = ctx_at("/data/sub/dotfiles");
     let w = world(vec![("/home/u/p", dir_link("/data"))]);
-    let p = pkg_to("h", "~/p", &repo_ctx, &["dotfiles"]);
-    let plan = plan_link(&[p], &repo_ctx, ConflictPolicy::Backup, w);
-    assert_eq!(kinds(&plan), [&ConflictKind::InsideRepo]);
+    let p = pkg_to("h", "~/p", &repo_ctx, &["sub"]);
+    for policy in POLICIES {
+        let plan = plan_link(std::slice::from_ref(&p), &repo_ctx, policy, &w);
+        assert_eq!(kinds(&plan), [&ConflictKind::ContainsRepo], "{policy:?}");
+    }
 }
 
 #[test]
@@ -478,7 +538,9 @@ fn two_packages_reaching_one_file_through_different_links_clash() {
 fn a_file_where_another_package_needs_a_directory_clashes() {
     let a = || pkg_to("a", "~/.config", &ctx(), &["foo"]);
     let b = || pkg_to("b", "~/.config/foo", &ctx(), &["bar"]);
-    for existing in [None, Some(Observed::Dir)] {
+    // Nothing there, a real directory, and the user's own link to one
+    // (review of #8, round 2, finding 2).
+    for existing in [None, Some(Observed::Dir), Some(dir_link("/data/foo"))] {
         for policy in POLICIES {
             for order in [[a(), b()], [b(), a()]] {
                 let w = world(match &existing {
@@ -589,6 +651,52 @@ fn a_dangling_link_to_a_deleted_source_is_still_ours() {
         ("/home/u/.config/x/deleted", dangling("../../other/deleted")),
     ]);
     let plan = plan_unlink(&[pkg("x", &["deleted"])], &ctx(), w);
+    assert_eq!((plan.remove.len(), plan.left.len()), (0, 1));
+}
+
+/// Review of #8, round 2, finding 3: `~/.config/y` is a folded stow link to
+/// `<repo>/y`, and `<repo>/y/a` links to `../x/a`. For a package `x` placed
+/// in `~/.config/y`, "the link at the target" is the repository's own file:
+/// linking refuses the way, so unlinking touches nothing.
+#[test]
+fn unlink_touches_nothing_where_the_way_is_blocked() {
+    let w = world(vec![
+        ("/home/u/.config/y", dir_link("/home/u/dotfiles/y")),
+        (
+            "/home/u/.config/y/a",
+            Observed::Link {
+                dest: "../x/a".into(),
+                hops: vec!["/home/u/dotfiles/x/a".into()],
+                resolved: Some("/home/u/dotfiles/x/a".into()),
+                resolved_is_dir: false,
+            },
+        ),
+    ]);
+    let plan = plan_unlink(&[pkg_to("x", "~/.config/y", &ctx(), &["a"])], &ctx(), w);
+    assert!(plan.remove.is_empty());
+    assert!(matches!(
+        plan.blocked[..],
+        [(_, ConflictKind::BlockedParent { .. })]
+    ));
+}
+
+/// A link that resolves elsewhere isn't the package's, whatever its text
+/// folds to: only a dangling link is judged by its text.
+#[test]
+fn a_link_that_resolves_elsewhere_is_not_ours_whatever_its_text() {
+    let w = world(vec![
+        ("/home/u/.config/x", Observed::Dir),
+        (
+            "/home/u/.config/x/a",
+            Observed::Link {
+                dest: "../../dotfiles/x/a".into(),
+                hops: vec!["/elsewhere/a".into()],
+                resolved: Some("/elsewhere/a".into()),
+                resolved_is_dir: false,
+            },
+        ),
+    ]);
+    let plan = plan_unlink(&[pkg("x", &["a"])], &ctx(), w);
     assert_eq!((plan.remove.len(), plan.left.len()), (0, 1));
 }
 
