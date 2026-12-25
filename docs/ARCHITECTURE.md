@@ -242,7 +242,7 @@ Rules (as in revu):
     made is deleted (never a file it didn't make). A leftover `.<name>.homr-adopt` (homr stopped
     between the two renames) is never taken for a package's file, but it is listed as skipped,
     since it may be the user's only copy (beside a file named in `files` too, the file there or
-    not), and an adoption it blocks names it. Adoption
+    not; only a regular file counts, as adoption moves nothing else), and an adoption it blocks names it. Adoption
     replaces the package's copy: commit first, as uncommitted changes there are lost.
   - Neither touches what homr may not look at (permission denied): that is a conflict no flag
     resolves, as a parent it is a blocked way, and never taken for nothing.
@@ -355,7 +355,7 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    one. Non-UTF-8 names, sockets and devices are skipped too.
 5. *Bounded input.* `homr.toml` and homr's own config are refused past 64 KiB; walking stops at
    100,000 entries read (of every kind: folders and links count, and so do the lookups of a
-   package's `files` names, all from one budget) or depth 64 per package, and so does the scan of a target for links.
+   package's `files` names, all from one budget; a folder looked in is read once per package) or depth 64 per package, and so does the scan of a target for links.
 6. *git can't be pointed elsewhere.*
    - Remote URLs are a `RemoteUrl`: `https://`, `ssh://`, `user@host:path`, `file://` or an absolute
      path. `http://` and `git://` (no encryption) are refused, as are transport helpers (`ext::…`,
