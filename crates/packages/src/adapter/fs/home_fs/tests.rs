@@ -533,3 +533,38 @@ fn an_adoption_blocked_by_a_leftover_names_it() {
         "earlier"
     );
 }
+
+// --- Review of #12, round 5 ----------------------------------------------------
+
+/// Finding 1: adopting a file hard-linked to the package's copy: `rename`
+/// between two names of one file does nothing, so the temporary name is
+/// removed by hand; the link works and nothing is left behind.
+#[test]
+fn adopting_a_hard_link_to_the_packages_copy_leaves_nothing_behind() {
+    let w = World::new();
+    w.file("home/u/dotfiles/zsh/.zshrc");
+    fs::create_dir_all(w.at("home/u/.config/zsh")).unwrap();
+    fs::hard_link(
+        w.at("home/u/dotfiles/zsh/.zshrc"),
+        w.at("home/u/.config/zsh/.zshrc"),
+    )
+    .unwrap();
+    let fs = w.fs();
+    let ready = w
+        .plan(&fs, "zsh", &[".zshrc"], ConflictPolicy::Adopt)
+        .ready()
+        .unwrap();
+    fs.apply(&ready).unwrap();
+    assert!(
+        !w.at("home/u/dotfiles/zsh/..zshrc.homr-adopt").exists(),
+        "no leftover"
+    );
+    assert_eq!(
+        fs::read_link(w.at("home/u/.config/zsh/.zshrc")).unwrap(),
+        w.at("home/u/dotfiles/zsh/.zshrc")
+    );
+    assert_eq!(
+        fs::read_to_string(w.at("home/u/.config/zsh/.zshrc")).unwrap(),
+        "home/u/dotfiles/zsh/.zshrc"
+    );
+}
