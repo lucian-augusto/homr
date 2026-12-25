@@ -1,0 +1,14 @@
+[package]
+name = "homr-kernel"
+description = "Shared kernel: value objects every homr module agrees on"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

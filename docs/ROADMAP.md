@@ -7,19 +7,23 @@ Every phase ends with: `cargo build`, `cargo test`, `cargo clippy --all-targets 
 - [x] the application's name: **homr** (binary `homr`; crates `homr-*`; `~/.config/homr/`,
       `$XDG_STATE_HOME/homr/`; manifest `homr.toml`). Free on crates.io and Homebrew; `dfm` was
       taken by another dotfiles manager, `dottr` sounds like the existing `dotter`
-- [ ] create the GitHub repository; branch protection (rulesets) on `main`
-- [ ] licence: MIT OR Apache-2.0, as revu
+- [x] create the GitHub repository (public); rulesets on `main` copied from revu: pull requests
+      with one approval, no force-push or deletion, and the `ci` check required
+- [x] licence: MIT OR Apache-2.0, as revu
 
-## Phase 0 — Foundation
-1. [ ] Cargo workspace (`crates/`, `crates/shared/`), shared lints (`unsafe_code = forbid`, clippy
-       `all`), MSRV pinned, `deny.toml` (advisories, licences, crates.io only; bans on TLS stacks,
-       `reqwest` and `git2`: the tool makes no network calls of its own)
-2. [ ] `kernel`: `PackageName`, `ProfileName`, `RelPath`, `text::plain` (+ tests, hostile inputs)
-3. [ ] CI as revu's: fmt, clippy, test (Linux per PR, macOS on `main`), doc, MSRV, cargo-deny,
-       actions pinned by SHA, a summing `ci` job
-4. [ ] `docs/ARCHITECTURE.md`, this roadmap, `SECURITY.md`, `README.md`
+## Phase 0 — Foundation ✅
+One pull request: the `ci` check is required on `main`, so CI arrives with the first code.
+1. [x] Cargo workspace (`crates/`, `crates/shared/`), shared lints (`unsafe_code = forbid`, clippy
+       `all`), MSRV 1.88, `deny.toml` (advisories, licences, crates.io only; bans on TLS stacks,
+       `reqwest` and `git2`: the tool makes no network calls of its own). Each phase adds its crates
+       to the workspace.
+2. [x] `kernel`: `PackageName`, `ProfileName`, `RelPath`, `text::plain` (+ tests, hostile inputs)
+3. [x] CI as revu's: fmt, clippy, test (Linux per PR, macOS on `main`; offline, behind a dead proxy),
+       doc, MSRV, cargo-deny, actions pinned by SHA, a summing `ci` job; Dependabot (cargo and
+       actions, a week's cooldown)
+4. [x] `docs/ARCHITECTURE.md`, this roadmap, `SECURITY.md`, `README.md`
 
-- **Demo:** `cargo test` on an empty shell of crates; CI green.
+- **Demo:** `cargo test` runs the kernel's tests; CI green.
 
 ## Phase 1 — Packages and linking (the stow part)
 1. [ ] `packages` domain: `Manifest` (implicit and declared packages, `source`/`files`/`target`/
