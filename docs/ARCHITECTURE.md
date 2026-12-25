@@ -231,10 +231,35 @@ Rules (as in revu):
 
 - **Conflicts** stop the whole command before anything changes, and every one is listed. Two opt-in
   ways out:
-  - `--backup` moves what is there to `$XDG_STATE_HOME/homr/backups/<UTC time>/<path under ~>`, then links.
-    Nothing is ever deleted.
+  - `--backup` moves what is there aside, next to it, then links: `kitty.conf` becomes
+    `kitty.conf.homr-backup` (or `.homr-backup.1`, `.2`… if that is taken). One rename, on the same
+    disk and in a folder the plan has already checked, so its mode is kept, nothing is copied, and
+    the backup is where you'd look for it. Nothing is ever deleted.
   - `--adopt` moves a **file** that is there into the repository, over the package's copy, then links
     (stow's `--adopt`): `git diff` shows what changed. Directories and foreign links can't be adopted.
+    Across disks the file is copied (private while it is written, then its own mode) and then
+    removed. If adopting fails halfway, the file goes back where it was, and a partial copy homr
+    made is deleted (never a file it didn't make). A leftover `.<name>.homr-adopt` (homr stopped
+    between the two renames) is never taken for a package's file, but it is listed as skipped,
+    since it may be the user's only copy (beside a file named in `files` too, the file there or
+    not; only a regular file counts, as adoption moves nothing else), and an adoption it blocks names it. Adoption
+    replaces the package's copy: commit first, as uncommitted changes there are lost.
+  - Neither touches what homr may not look at (permission denied): that is a conflict no flag
+    resolves, as a parent it is a blocked way, and never taken for nothing.
+- **Applying** checks every step again right before making it: a link is made with `symlink(2)` and
+  a file moved with a rename that refuses an existing destination (`renameat2(RENAME_NOREPLACE)`,
+  `renameatx_np(RENAME_EXCL)` on macOS), so what appeared since the plan is never overwritten, and
+  what is there to move aside must still be what the plan saw. A disk without that rename stops with
+  an error. Two targets that differ only in case are a conflict of the plan itself (`CaseOnly`), so
+  a dry run shows it and an already-linked one counts, and a target inside another's file spelled
+  in another case (`app/a/b` against `App/a`) is one too (`CaseNested`). The comparison is by lowercase only: two spellings of one accent (`é` as one
+  character, or `e` and a combining accent) aren't caught yet, so on a disk that treats them as one
+  name the second link stops applying partway, with nothing overwritten (#14): on a case-insensitive disk they are one file.
+  It is refused on Linux too, where `Makefile` and `makefile` could both exist; there is no flag
+  around it. A failure stops applying and says how many steps were made.
+- **The state store is checked first.** Before anything in `$HOME` changes, the state folder is
+  checked (a link refused) and its lock opened, so a store that would refuse stops the command
+  before any change, not after.
 - **Unlink** removes only links that point to the package's own file; anything else at the target is
   left and reported. A link is removed only if it still reads as it did when planned: one put back
   pointing elsewhere in the meantime is kept (`Changed`). Directories that become empty are removed,
@@ -331,7 +356,8 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    (`nvim/x -> /etc/passwd` or `-> ~/.ssh/id_ed25519`) is skipped and reported; walking never follows
    one. Non-UTF-8 names, sockets and devices are skipped too.
 5. *Bounded input.* `homr.toml` and homr's own config are refused past 64 KiB; walking stops at
-   100,000 files or depth 64 per package.
+   100,000 entries read (of every kind: folders and links count, and so do the lookups of a
+   package's `files` names, all from one budget; a folder looked in is read once per package) or depth 64 per package, and so does the scan of a target for links.
 6. *git can't be pointed elsewhere.*
    - Remote URLs are a `RemoteUrl`: `https://`, `ssh://`, `user@host:path`, `file://` or an absolute
      path. `http://` and `git://` (no encryption) are refused, as are transport helpers (`ext::…`,
@@ -354,7 +380,10 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    bidi controls, zero-width and tag characters are dropped from file names, package names from the
    repository, and everything git prints. git's output is captured and filtered, never passed through;
    prompts for passwords and passphrases go to the terminal directly, as git and ssh open it themselves.
-9. *State is private.* `~/.local/state/homr` is created 0700; backups keep their modes.
+9. *State is private.* `~/.local/state/homr` is created 0700 (a link there is refused) and
+   `state.toml` 0600, written to a new file and renamed into place. It is changed under a lock
+   (`flock` on `state.lock`), so two homr processes can't lose each other's change. Backups keep
+   their modes.
 
 **Not defended.** Someone who can already write to your home directory (they could edit `~/.zshrc`
 themselves); a race in which another process swaps a directory for a link between homr's check and

@@ -751,3 +751,71 @@ fn a_relative_link_is_read_against_its_real_directory() {
     let plan = plan_unlink(&[p], &repo_ctx, w);
     assert_eq!(plan.remove.len(), 1);
 }
+
+/// What homr may not look at is never taken for nothing, nor moved aside:
+/// at the target, a conflict no flag resolves; above it, a blocked way.
+#[test]
+fn what_cannot_be_read_is_never_touched() {
+    let at_target = world(vec![("/home/u/.config/x/a", Observed::Unreadable)]);
+    for policy in POLICIES {
+        let plan = plan_link(&[pkg("x", &["a"])], &ctx(), policy, &at_target);
+        assert_eq!(
+            kinds(&plan),
+            [&ConflictKind::Occupied(Observed::Unreadable)],
+            "{policy:?}"
+        );
+        assert!(!plan.conflicts()[0].kind.resolvable());
+    }
+    let above = world(vec![("/home/u/.config/x", Observed::Unreadable)]);
+    let plan = plan_link(&[pkg("x", &["a"])], &ctx(), ConflictPolicy::Backup, above);
+    assert!(matches!(
+        kinds(&plan)[..],
+        [ConflictKind::BlockedParent { .. }]
+    ));
+}
+
+/// Review of #12, finding 5: targets that differ only in case are a
+/// conflict in the plan itself (so a dry run shows it), already-linked
+/// ones included.
+#[test]
+fn targets_differing_only_in_case_clash_in_the_plan() {
+    let a = pkg_to("a", "~/.config/App", &ctx(), &["x"]);
+    let b = pkg_to("b", "~/.config/app", &ctx(), &["x"]);
+    let plan = plan_link(
+        &[a.clone(), b.clone()],
+        &ctx(),
+        ConflictPolicy::Backup,
+        world(vec![]),
+    );
+    let case_only = |plan: &LinkPlan| {
+        matches!(plan.conflicts(), [c] if c.placement.package.as_str() == "b"
+            && matches!(&c.kind, ConflictKind::CaseOnly { other, .. } if other.as_str() == "a")
+            && !c.kind.resolvable())
+    };
+    assert!(case_only(&plan), "both missing: {:?}", plan.conflicts());
+
+    let linked = world(vec![(
+        "/home/u/.config/App/x",
+        link("/home/u/dotfiles/a/x"),
+    )]);
+    let plan = plan_link(&[a, b], &ctx(), ConflictPolicy::Backup, linked);
+    assert!(case_only(&plan), "one linked: {:?}", plan.conflicts());
+}
+
+/// Review of #12 round 2 (optional): one target inside another's place
+/// that differs only in case clashes too.
+#[test]
+fn a_target_inside_a_place_differing_only_in_case_clashes() {
+    let a = pkg_to("a", "~/.config/App", &ctx(), &["a"]);
+    let b = pkg_to("b", "~/.config/app", &ctx(), &["a/b"]);
+    let plan = plan_link(&[a, b], &ctx(), ConflictPolicy::Backup, world(vec![]));
+    assert!(
+        matches!(plan.conflicts(), [c] if c.placement.package.as_str() == "b"
+            && matches!(&c.kind, ConflictKind::CaseNested { other, at }
+                if other.as_str() == "a" && at == Path::new("/home/u/.config/App/a"))
+            && !c.kind.resolvable()
+            && c.kind.describe().contains("inside")),
+        "{:?}",
+        plan.conflicts()
+    );
+}

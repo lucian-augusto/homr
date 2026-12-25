@@ -231,6 +231,8 @@ impl TargetFs for FakeFs {
 struct FakeStore {
     selection: Mutex<Selection>,
     saves: Mutex<usize>,
+    /// `prepare` refuses, as a state folder homr won't use would.
+    refuse: bool,
 }
 
 impl FakeStore {
@@ -254,10 +256,19 @@ impl SelectionStore for FakeStore {
         Ok(self.get())
     }
 
-    fn save(&self, selection: &Selection) -> Result<(), PackagesError> {
-        *self.selection.lock().unwrap() = selection.clone();
-        *self.saves.lock().unwrap() += 1;
+    fn prepare(&self) -> Result<(), PackagesError> {
+        if self.refuse {
+            return Err(PackagesError::State("refused".into()));
+        }
         Ok(())
+    }
+
+    fn update(&self, change: &mut dyn FnMut(&mut Selection)) -> Result<Selection, PackagesError> {
+        self.prepare()?;
+        let mut selection = self.selection.lock().unwrap();
+        change(&mut selection);
+        *self.saves.lock().unwrap() += 1;
+        Ok(selection.clone())
     }
 }
 
@@ -1123,4 +1134,24 @@ fn every_package_claiming_the_folder_is_checked_for_the_same_target() {
             by: name("term"),
         }]
     );
+}
+
+/// Review of #12, finding 1: a store that would refuse stops `link` and
+/// `unlink` before anything changes.
+#[test]
+fn a_store_that_would_refuse_stops_the_command_before_any_change() {
+    let mut store = FakeStore::with(&["kitty"]);
+    store.refuse = true;
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf", "kitty/theme.conf"],
+        FakeFs::new(&[(
+            "/home/u/.config/kitty/theme.conf",
+            link_to("/home/u/dotfiles/kitty/theme.conf"),
+        )]),
+        store,
+    );
+    assert!(w.service.link(&link_request(&["kitty"])).is_err());
+    assert!(w.service.unlink(&unlink_request(&["kitty"])).is_err());
+    assert_eq!(w.fs.done(), Vec::<String>::new());
 }

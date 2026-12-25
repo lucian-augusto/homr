@@ -53,6 +53,9 @@ pub enum Observed {
     },
     /// A socket, device or fifo.
     Other,
+    /// Something homr may not look at (permission denied): never taken for
+    /// nothing, never moved aside.
+    Unreadable,
 }
 
 impl Observed {
@@ -64,6 +67,7 @@ impl Observed {
             Self::Dir => "a directory".into(),
             Self::Link { dest, .. } => format!("a link to {}", show(dest)),
             Self::Other => "a special file".into(),
+            Self::Unreadable => "something homr isn't allowed to look at".into(),
         }
     }
 }
@@ -201,6 +205,14 @@ pub enum ConflictKind {
     /// Another file is placed at a directory on this one's way
     /// (`~/.config/foo` against `~/.config/foo/bar`): both can't be placed.
     NestedTarget { other: PackageName, at: PathBuf },
+    /// Another package's target differs from this one only in case: on a
+    /// case-insensitive disk (macOS's default) they are one file. Refused
+    /// on every system.
+    CaseOnly { other: PackageName, at: PathBuf },
+    /// This target is inside a place another package's file takes, spelled
+    /// in another case (`app/a/b` against `App/a`): on a case-insensitive
+    /// disk it would need that file to be a folder. Refused on every system.
+    CaseNested { other: PackageName, at: PathBuf },
     /// The target isn't below `$HOME`. Can't happen for a target built from
     /// a manifest `Target`; refused rather than assumed.
     OutsideHome,
@@ -230,6 +242,16 @@ impl ConflictKind {
                 "package {other} places a file at {}, on this one's way",
                 show(at)
             ),
+            Self::CaseOnly { other, at } => format!(
+                "package {other} places a file at {}, which differs from this one only in case: \
+                 on a case-insensitive disk they are one file",
+                show(at)
+            ),
+            Self::CaseNested { other, at } => format!(
+                "package {other} places a file at {}; this target is inside it, spelled in \
+                 another case: on a case-insensitive disk that file would have to be a folder",
+                show(at)
+            ),
             Self::OutsideHome => "it is outside your home directory".into(),
             Self::InsideRepo => "it is inside the dotfiles repository".into(),
             Self::ContainsRepo => "it holds the dotfiles repository".into(),
@@ -239,7 +261,10 @@ impl ConflictKind {
     /// Whether `--backup` or `--adopt` could resolve it: `Occupied` by one
     /// or both, `CannotAdopt` by `--backup`.
     pub fn resolvable(&self) -> bool {
-        matches!(self, Self::Occupied(_) | Self::CannotAdopt(_))
+        match self {
+            Self::Occupied(o) | Self::CannotAdopt(o) => *o != Observed::Unreadable,
+            _ => false,
+        }
     }
 }
 
@@ -334,6 +359,47 @@ pub fn plan_link(
             }
         }
     }
+    // Differing only in case is one place on a case-insensitive disk: seen
+    // here, before what is at each target, so an already-linked file
+    // counts and a dry run shows it.
+    let mut folded: HashMap<String, (&Path, &PackageName)> = HashMap::new();
+    for (i, (placement, r)) in routed.iter().enumerate() {
+        let key = r.real_target.to_string_lossy().to_lowercase();
+        match folded.get(&key) {
+            Some((at, other)) if *at != r.real_target.as_path() => {
+                clashes.entry(i).or_insert(ConflictKind::CaseOnly {
+                    other: (*other).clone(),
+                    at: at.to_path_buf(),
+                });
+            }
+            Some(_) => {}
+            None => {
+                folded.insert(key, (&r.real_target, &placement.package));
+            }
+        }
+    }
+    // And one inside a place that differs from another's only in case
+    // (`App/a` against `app/a/b`): an exact match is `NestedTarget`'s.
+    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+    for (i, (_, r)) in routed.iter().enumerate() {
+        let mut on_the_way = r
+            .real_target
+            .ancestors()
+            .skip(1)
+            .chain(r.passed.iter().flat_map(|p| p.ancestors()));
+        let near = on_the_way.find_map(|a| {
+            folded
+                .get(&fold(a))
+                .filter(|(at, _)| *at != a)
+                .map(|(at, other)| (*at, *other))
+        });
+        if let Some((at, other)) = near {
+            clashes.entry(i).or_insert(ConflictKind::CaseNested {
+                other: other.clone(),
+                at: at.to_path_buf(),
+            });
+        }
+    }
     for (i, (_, r)) in routed.iter().enumerate() {
         // Above the real target, or at or above a link the walk went through.
         let mut on_the_way = r
@@ -363,6 +429,11 @@ pub fn plan_link(
         }
         match (observed, policy) {
             (Observed::Missing, _) => plan.steps.push(Step::Link(placement)),
+            // Neither moved aside nor adopted: homr can't see what it is.
+            (Observed::Unreadable, _) => plan.conflicts.push(Conflict {
+                placement,
+                kind: ConflictKind::Occupied(Observed::Unreadable),
+            }),
             (observed, ConflictPolicy::Refuse) => plan.conflicts.push(Conflict {
                 placement,
                 kind: ConflictKind::Occupied(observed),
