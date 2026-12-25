@@ -1,0 +1,15 @@
+[package]
+name = "homr-packages"
+description = "Packages: the manifest, link plans, and the machine's selection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+homr-kernel.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
