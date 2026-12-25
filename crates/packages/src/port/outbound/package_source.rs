@@ -19,6 +19,9 @@ pub trait PackageSource: Send + Sync {
     /// differently written accent would open another name. One not found
     /// so is [`crate::domain::SkipReason::NotFound`]. Links in the
     /// repository are never followed, and the walk is bounded; what it
-    /// passes over is in [`Listing::skipped`].
+    /// passes over is in [`Listing::skipped`]. Only `spec`'s own `ignore`
+    /// (and the names never linked) apply below the source, never the
+    /// manifest's top-level `ignore`: the service asks for a folder that
+    /// list ignores when it unlinks a package that was selected before.
     fn files(&self, spec: &PackageSpec) -> Result<Listing, PackagesError>;
 }

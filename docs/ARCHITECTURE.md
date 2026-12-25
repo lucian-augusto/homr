@@ -243,7 +243,9 @@ Rules (as in revu):
   `~/.config/<name>`, with what its folder holds if the folder is still there. The warning says why
   it is no package: the folder left (a target its old declaration gave isn't searched), the manifest
   ignores it, or a declared package takes it as its source. If that package also has the same
-  target, the links are its own now: unlinking the old name is refused, naming it.
+  target, the links are its own now: unlinking the old name leaves them and only drops the name
+  from the selection, with a warning naming that package. `apply` gives the same reasons for a
+  selected name that is no package.
 - **Reports say what was left out.** `link`, `apply` and `unlink` report each package's skipped
   files (a `files` entry not in the repository, a link in it, the walk's limit) next to the
   outcome, so "applied" never hides a missed file.

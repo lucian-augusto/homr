@@ -709,7 +709,10 @@ fn apply_links_the_selection_leaving_out_what_cannot_be_linked() {
                 package: name("aerospace"),
                 only: "macos".into()
             },
-            Warning::Gone(name("vanished")),
+            Warning::Gone {
+                package: name("vanished"),
+                absence: Absence::Missing,
+            },
         ]
     );
     // The selection is the user's: apply doesn't trim it.
@@ -984,8 +987,9 @@ fn a_selected_package_whose_folder_is_now_ignored_is_unlinked() {
 
 /// Finding 1, second case: `[packages.term] source = "kitty"` now claims
 /// the folder. With another target, `kitty`'s old links are still its own
-/// and are removed; with the same target, they are `term`'s now, and
-/// unlinking `kitty` is refused, naming `term`.
+/// and are removed; with the same target, they are `term`'s now: they are
+/// left, and `kitty` is only dropped from the selection (round 3, finding
+/// 1: a refusal could never be cleared).
 #[test]
 fn a_selected_package_whose_folder_another_package_claims() {
     let elsewhere = manifest(
@@ -1021,11 +1025,69 @@ fn a_selected_package_whose_folder_another_package_claims() {
         FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
         FakeStore::with(&["kitty"]),
     );
-    let err = w.service.unlink(&unlink_request(&["kitty"])).unwrap_err();
-    assert!(
-        matches!(&err, PackagesError::TakenOver { package, by } if package.as_str() == "kitty" && by.as_str() == "term"),
-        "{err:?}"
-    );
+    let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
+    assert_eq!(report.outcome, Outcome::Applied);
+    assert!(report.plan.remove.is_empty());
     assert_eq!(w.fs.done(), Vec::<String>::new());
-    assert_eq!(names(&w.store.get().active), ["kitty"]);
+    assert_eq!(
+        w.fs.observe(Path::new(KITTY_CONF)),
+        link_to(KITTY_SRC),
+        "term's link survives"
+    );
+    assert!(w.store.get().active.is_empty());
+    assert_eq!(
+        report.warnings,
+        [Warning::TakenOver {
+            package: name("kitty"),
+            by: name("term"),
+        }]
+    );
+}
+
+/// Round 3, finding 2: `apply` says why a selected name is no package, as
+/// `unlink` does: not "the repository no longer has it" while its folder
+/// is there.
+#[test]
+fn apply_says_why_a_selected_name_is_no_package() {
+    let mut declared_pkgs = BTreeMap::new();
+    declared_pkgs.insert(
+        name("term"),
+        declared("term", Some("kitty"), None, "~/.config/term"),
+    );
+    let m = Manifest::new(
+        vec![Glob::new("old*").unwrap()],
+        declared_pkgs,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let w = world(
+        m,
+        &["kitty/kitty.conf", "oldvim/vimrc"],
+        FakeFs::new(&[]),
+        FakeStore::with(&["kitty", "oldvim", "gone"]),
+    );
+    let report = w.service.apply(&apply_request(None)).unwrap();
+    assert_eq!(
+        report.warnings,
+        [
+            Warning::Gone {
+                package: name("gone"),
+                absence: Absence::Missing,
+            },
+            Warning::Gone {
+                package: name("kitty"),
+                absence: Absence::Claimed(name("term")),
+            },
+            Warning::Gone {
+                package: name("oldvim"),
+                absence: Absence::Ignored,
+            },
+        ]
+    );
+    let said: Vec<String> = report.warnings.iter().map(Warning::describe).collect();
+    assert!(
+        said[1].contains("its folder is package term's source"),
+        "{said:?}"
+    );
+    assert!(said[2].contains("homr.toml ignores its folder"), "{said:?}");
 }
