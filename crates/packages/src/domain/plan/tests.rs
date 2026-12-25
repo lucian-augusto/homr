@@ -361,7 +361,7 @@ fn a_parent_link_with_any_hop_in_the_repo_is_not_followed() {
 /// Review of #8, round 2, finding 1: `~/code -> /data/code`, the repository
 /// at `/data/code/dotfiles`. The user linked `~/.config/foo` by hand to
 /// `~/code/dotfiles/foo`; a pull made `foo` a link to `/data/shared`. Hops
-/// are real paths, so the first is `/data/code/dotfiles/foo`: in the
+/// are real paths, so one of them is `/data/code/dotfiles/foo`: in the
 /// repository, however the link was written.
 #[test]
 fn a_parent_link_written_through_another_link_into_the_repo_is_not_followed() {
