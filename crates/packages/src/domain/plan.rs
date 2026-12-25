@@ -29,10 +29,12 @@ pub enum Observed {
     Link {
         /// Where it points, as written in the link (maybe relative).
         dest: PathBuf,
-        /// Every place the link leads through, in order: each hop's
-        /// destination made absolute against the real directory of the link
-        /// it came from. A chain through the repository shows here even when
-        /// it ends outside it.
+        /// Every place the link leads through, in order, each as a *real*
+        /// path: its directory canonical (links met along the way followed,
+        /// `..` resolved), only its last part as written. So a chain through
+        /// the repository shows here even when it ends outside it, and even
+        /// when it was written through another link (`~/code/dotfiles/foo`
+        /// with `~/code -> /data/code` is the hop `/data/code/dotfiles/foo`).
         hops: Vec<PathBuf>,
         /// Where it leads in the end (canonical), if it leads anywhere.
         resolved: Option<PathBuf>,
@@ -271,6 +273,10 @@ struct Route {
     real_parent: PathBuf,
     /// The real path of the target itself.
     real_target: PathBuf,
+    /// Where the walk went through a link: the link's own real place, and
+    /// each of its hops. Another package's file at any of them (or above
+    /// one) stands in this one's way, as much as one above `real_target`.
+    passed: Vec<PathBuf>,
 }
 
 /// Plan the links for `packages`, given what `observe` reports at a path.
@@ -314,11 +320,13 @@ pub fn plan_link(
         }
     }
     for (i, (_, r)) in routed.iter().enumerate() {
-        let ancestor = r
+        // Above the real target, or at or above a link the walk went through.
+        let mut on_the_way = r
             .real_target
             .ancestors()
             .skip(1)
-            .find_map(|a| owner.get(a).map(|other| (a, *other)));
+            .chain(r.passed.iter().flat_map(|p| p.ancestors()));
+        let ancestor = on_the_way.find_map(|a| owner.get(a).map(|other| (a, *other)));
         if let Some((at, other)) = ancestor {
             clashes.entry(i).or_insert(ConflictKind::NestedTarget {
                 other: other.clone(),
@@ -390,6 +398,7 @@ fn route(
 
     let mut logical = ctx.home.clone();
     let mut real = ctx.home.clone();
+    let mut passed = Vec::new();
     let mut missing = false;
     for part in parents {
         logical.push(part);
@@ -405,7 +414,13 @@ fn route(
             }
             Observed::Dir => real.push(part),
             observed => match followed(&observed, &real, &ctx.repo) {
-                Some(resolved) => real = resolved,
+                Some(resolved) => {
+                    passed.push(real.join(part));
+                    if let Observed::Link { hops, .. } = &observed {
+                        passed.extend(hops.iter().cloned());
+                    }
+                    real = resolved;
+                }
                 None => {
                     return Err(ConflictKind::BlockedParent {
                         parent: logical,
@@ -429,6 +444,7 @@ fn route(
     Ok(Route {
         real_parent: real,
         real_target,
+        passed,
     })
 }
 
@@ -475,13 +491,22 @@ fn absolute(dest: &Path, dir: &Path) -> PathBuf {
 }
 
 /// Whether `observed`, sitting in the real directory `dir`, is a link to
-/// `source`: written so, leading there, or, dangling, written relative to
-/// it (a relative link left by stow, or `ln -s` by hand, counts).
+/// `source`: written so, or leading there (a relative link left by stow, or
+/// `ln -s` by hand, counts). Only a dangling link, which leads nowhere, is
+/// judged by its text read against `dir`: one that resolves elsewhere isn't
+/// the package's, whatever its text folds to.
 fn points_to(observed: &Observed, source: &Path, dir: &Path) -> bool {
     match observed {
-        Observed::Link { dest, resolved, .. } => {
-            dest == source || resolved.as_deref() == Some(source) || absolute(dest, dir) == source
-        }
+        Observed::Link {
+            dest,
+            resolved: Some(resolved),
+            ..
+        } => dest == source || resolved == source,
+        Observed::Link {
+            dest,
+            resolved: None,
+            ..
+        } => dest == source || absolute(dest, dir) == source,
         _ => false,
     }
 }
@@ -512,12 +537,16 @@ pub fn file_states(
         .collect()
 }
 
-/// Which links to remove: only those that point to the package's own file.
+/// Which links to remove: only those that point to the package's own file,
+/// on a way `plan_link` would take.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnlinkPlan {
     pub remove: Vec<Placement>,
     /// Something else is there: left alone, and reported.
     pub left: Vec<(Placement, Observed)>,
+    /// The way to the target is blocked, or it lands in or around the
+    /// repository: nothing there is touched, and the reason is reported.
+    pub blocked: Vec<(Placement, ConflictKind)>,
 }
 
 /// Plan removing the links of `packages`' files. A file a pull deleted is
@@ -531,19 +560,19 @@ pub fn plan_unlink(
 ) -> UnlinkPlan {
     let mut plan = UnlinkPlan::default();
     for placement in packages.iter().flat_map(PackageFiles::placements) {
-        // The real directory the link sits in, to read a relative link
-        // against; where the way is blocked, the path as written.
-        let dir = match route(&placement.target, ctx, &observe) {
-            Ok(r) => r.real_parent,
-            Err(_) => placement
-                .target
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default(),
+        // Where linking would refuse, unlinking touches nothing: through a
+        // folded stow link, "the link at the target" is a file of the
+        // repository itself.
+        let r = match route(&placement.target, ctx, &observe) {
+            Ok(r) => r,
+            Err(kind) => {
+                plan.blocked.push((placement, kind));
+                continue;
+            }
         };
         match observe(&placement.target) {
             Observed::Missing => {}
-            o if points_to(&o, &placement.source, &dir) => plan.remove.push(placement),
+            o if points_to(&o, &placement.source, &r.real_parent) => plan.remove.push(placement),
             o => plan.left.push((placement, o)),
         }
     }
