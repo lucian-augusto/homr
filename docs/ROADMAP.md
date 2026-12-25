@@ -33,9 +33,10 @@ One pull request: the `ci` check is required on `main`, so CI arrives with the f
 3. [x] ports `BrowsePackages`, `LinkPackages` (in); `PackageSource`, `TargetFs`, `SelectionStore`
        (out); `PackagesService` against in-memory fakes; names in the manifest match exactly (#7);
        `unlink` finds the links of deleted files by scanning the targets (#9; recorded links: #10)
-4. [ ] `fs` adapter: reading `homr.toml` (64 KiB cap, unknown keys refused), walking without following
-       links (100,000 files, depth 64), `Observed` per path, `symlink(2)` with no overwrite, backups,
-       adoption (rename, copy + remove across file systems), state file (0700 folder)
+4. [x] `fs` adapter: reading `homr.toml` (64 KiB cap, unknown keys refused), walking without following
+       links (100,000 files, depth 64), `Observed` per path (hops one part at a time, unreadable
+       reported), `symlink(2)` and renames with no overwrite, backups next to the target, adoption
+       (rename, copy + remove across file systems), state file (0700 folder, locked)
 5. [ ] app: config (`~/.config/<name>/config.toml`: where the repository is), composition root, CLI
        (`list`, `status`, `link`, `unlink`, `apply`, `profiles`; `--dry-run`, `--backup`, `--adopt`,
        `--repo`), output filtered through `text::plain`

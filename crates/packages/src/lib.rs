@@ -6,7 +6,9 @@
 //! - [`application`]: the service behind the inbound ports
 //! - [`port`]: what the feature offers the UI (`inbound`) and what it needs
 //!   from the outside world (`outbound`)
+//! - [`adapter`]: implementations of the outbound ports
 
+pub mod adapter;
 pub mod application;
 pub mod domain;
 pub mod port;
