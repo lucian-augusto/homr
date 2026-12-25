@@ -9,7 +9,8 @@ use homr_kernel::{PackageName, ProfileName, RelPath};
 
 use super::*;
 use crate::domain::{
-    Entry, FileState, Listing, Observed, ReadyPlan, Removal, Scan, SkipReason, Skipped, Target,
+    Absence, Entry, FileState, Glob, Listing, Observed, ReadyPlan, Removal, Scan, SkipReason,
+    Skipped, Target,
 };
 
 const HOME: &str = "/home/u";
@@ -851,7 +852,8 @@ fn a_selected_package_that_left_the_repository_can_be_unlinked() {
         report.warnings,
         [Warning::GoneUnlinked {
             package: name("kitty"),
-            dir: "/home/u/.config/kitty".into()
+            dir: "/home/u/.config/kitty".into(),
+            absence: Absence::Missing,
         }]
     );
     // A name neither in the repository nor selected is still unknown.
@@ -945,4 +947,85 @@ fn names_are_checked_with_one_listing_per_directory() {
     // The root for the top-level directories, then the root and `bin` once
     // each for the check.
     assert_eq!(*source.1.lock().unwrap(), 3);
+}
+
+// --- Review of #11, round 2 -------------------------------------------------
+
+/// Finding 1: `kitty` was linked, then homr.toml ignored its folder, which
+/// is still there. It is no package now, but its live links are still its
+/// own: unlink removes them, and says why it is no package.
+#[test]
+fn a_selected_package_whose_folder_is_now_ignored_is_unlinked() {
+    let m = Manifest::new(
+        vec![Glob::new("kitty").unwrap()],
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let w = world(
+        m,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
+        FakeStore::with(&["kitty"]),
+    );
+    let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
+    assert_eq!(w.fs.done(), [format!("remove {KITTY_CONF}")]);
+    assert!(w.store.get().active.is_empty());
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(
+        report.warnings,
+        [Warning::GoneUnlinked {
+            package: name("kitty"),
+            dir: "/home/u/.config/kitty".into(),
+            absence: Absence::Ignored,
+        }]
+    );
+}
+
+/// Finding 1, second case: `[packages.term] source = "kitty"` now claims
+/// the folder. With another target, `kitty`'s old links are still its own
+/// and are removed; with the same target, they are `term`'s now, and
+/// unlinking `kitty` is refused, naming `term`.
+#[test]
+fn a_selected_package_whose_folder_another_package_claims() {
+    let elsewhere = manifest(
+        vec![(
+            "term",
+            declared("term", Some("kitty"), None, "~/.config/term"),
+        )],
+        vec![],
+    );
+    let w = world(
+        elsewhere,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
+        FakeStore::with(&["kitty"]),
+    );
+    let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
+    assert_eq!(w.fs.done(), [format!("remove {KITTY_CONF}")]);
+    assert!(matches!(
+        &report.warnings[..],
+        [Warning::GoneUnlinked { absence: Absence::Claimed(by), .. }] if by.as_str() == "term"
+    ));
+
+    let same_place = manifest(
+        vec![(
+            "term",
+            declared("term", Some("kitty"), None, "~/.config/kitty"),
+        )],
+        vec![],
+    );
+    let w = world(
+        same_place,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
+        FakeStore::with(&["kitty"]),
+    );
+    let err = w.service.unlink(&unlink_request(&["kitty"])).unwrap_err();
+    assert!(
+        matches!(&err, PackagesError::TakenOver { package, by } if package.as_str() == "kitty" && by.as_str() == "term"),
+        "{err:?}"
+    );
+    assert_eq!(w.fs.done(), Vec::<String>::new());
+    assert_eq!(names(&w.store.get().active), ["kitty"]);
 }

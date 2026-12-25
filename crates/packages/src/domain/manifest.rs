@@ -149,6 +149,17 @@ impl PackageSpec {
     }
 }
 
+/// Why a name this machine selected is no package now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Absence {
+    /// Its folder has left the repository.
+    Missing,
+    /// Its folder is there, but the manifest's `ignore` leaves it out.
+    Ignored,
+    /// Its folder is there, as the source of this declared package.
+    Claimed(PackageName),
+}
+
 /// The manifest as a whole. An absent `homr.toml` is [`Manifest::default`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
@@ -255,6 +266,25 @@ impl Manifest {
                 && !claimed.contains(dir)
                 && !self.ignore.iter().any(|g| g.matches(dir))
         })
+    }
+
+    /// Why `name`, not among [`Manifest::packages`], isn't one: its folder
+    /// is gone, or the manifest ignores it, or a declared package takes it
+    /// as its source. (A name can't be hidden, and a declared package of
+    /// that name would be among the packages.)
+    pub fn absence(&self, name: &PackageName, top_dirs: &[String]) -> Absence {
+        let dir = name.as_str();
+        if !top_dirs.iter().any(|d| d == dir) {
+            return Absence::Missing;
+        }
+        let claimer = self
+            .declared
+            .iter()
+            .find(|(_, spec)| spec.source.as_ref().is_some_and(|s| s.as_str() == dir));
+        match claimer {
+            Some((by, _)) => Absence::Claimed(by.clone()),
+            None => Absence::Ignored,
+        }
     }
 
     /// The packages the manifest declares, as written.

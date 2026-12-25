@@ -238,9 +238,12 @@ Rules (as in revu):
 - **Unlink** removes only links that point to the package's own file; anything else at the target is
   left and reported. A link is removed only if it still reads as it did when planned: one put back
   pointing elsewhere in the meantime is kept (`Changed`). Directories that become empty are removed,
-  up to the package's target, never `$HOME` itself. A selected package that has left the repository
-  can still be unlinked and dropped: its links are looked for where an undeclared package goes
-  (`~/.config/<name>`), with a warning that a target its old declaration gave isn't searched.
+  up to the package's target, never `$HOME` itself. A selected package that is no package now can
+  still be unlinked and dropped. It is taken as an undeclared package: its links are looked for in
+  `~/.config/<name>`, with what its folder holds if the folder is still there. The warning says why
+  it is no package: the folder left (a target its old declaration gave isn't searched), the manifest
+  ignores it, or a declared package takes it as its source. If that package also has the same
+  target, the links are its own now: unlinking the old name is refused, naming it.
 - **Reports say what was left out.** `link`, `apply` and `unlink` report each package's skipped
   files (a `files` entry not in the repository, a link in it, the walk's limit) next to the
   outcome, so "applied" never hides a missed file.
