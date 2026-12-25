@@ -368,8 +368,45 @@ fn a_parent_link_written_through_another_link_into_the_repo_is_not_followed() {
     let repo_ctx = ctx_at("/data/code/dotfiles");
     let parent = Observed::Link {
         dest: "/home/u/code/dotfiles/foo".into(),
-        hops: vec!["/data/code/dotfiles/foo".into(), "/data/shared".into()],
+        // `~/code` (a link met on the way), `foo` (the destination, itself
+        // a link), then where `foo` leads.
+        hops: vec![
+            "/home/u/code".into(),
+            "/data/code/dotfiles/foo".into(),
+            "/data/shared".into(),
+        ],
         resolved: Some("/data/shared".into()),
+        resolved_is_dir: true,
+    };
+    let p = pkg_to("x", "~/.config/foo", &repo_ctx, &["a"]);
+    for policy in POLICIES {
+        let w = world(vec![("/home/u/.config/foo", parent.clone())]);
+        let plan = plan_link(std::slice::from_ref(&p), &repo_ctx, policy, w);
+        assert!(
+            matches!(kinds(&plan)[..], [ConflictKind::BlockedParent { .. }]),
+            "{policy:?}: {:?}",
+            plan.conflicts()
+        );
+    }
+}
+
+/// Review of #8, round 3, finding 1: the same layout, but the pull replaced
+/// the repository's *directory* `d` with a link to `/data/shared`, and the
+/// user's link points to `~/code/dotfiles/d/foo`. Its text and its end are
+/// outside the repository; only the link met in the middle, `d` itself, is
+/// in it, so hops list every link traversed.
+#[test]
+fn a_parent_link_through_a_repo_link_in_the_middle_is_not_followed() {
+    let repo_ctx = ctx_at("/data/code/dotfiles");
+    let parent = Observed::Link {
+        dest: "/home/u/code/dotfiles/d/foo".into(),
+        // `~/code` and `d` (links met on the way), then the destination.
+        hops: vec![
+            "/home/u/code".into(),
+            "/data/code/dotfiles/d".into(),
+            "/data/shared/foo".into(),
+        ],
+        resolved: Some("/data/shared/foo".into()),
         resolved_is_dir: true,
     };
     let p = pkg_to("x", "~/.config/foo", &repo_ctx, &["a"]);
@@ -388,32 +425,6 @@ fn a_parent_link_written_through_another_link_into_the_repo_is_not_followed() {
 /// goes `~/.config/alt -> /data/mid -> /data/final`, and A places a file at
 /// `/data/mid` (through `~/.config/real -> /data`). Moving `/data/mid` aside
 /// for A would cut B's way; only the hops show it.
-/// Review of #8, round 3, finding 1: the same layout, but the pull replaced
-/// the repository's *directory* `d` with a link to `/data/shared`, and the
-/// user's link points to `~/code/dotfiles/d/foo`. Its text and its end are
-/// outside the repository; only the link met in the middle, `d` itself, is
-/// in it, so hops list every link traversed.
-#[test]
-fn a_parent_link_through_a_repo_link_in_the_middle_is_not_followed() {
-    let repo_ctx = ctx_at("/data/code/dotfiles");
-    let parent = Observed::Link {
-        dest: "/home/u/code/dotfiles/d/foo".into(),
-        hops: vec!["/data/code/dotfiles/d".into(), "/data/shared/foo".into()],
-        resolved: Some("/data/shared/foo".into()),
-        resolved_is_dir: true,
-    };
-    let p = pkg_to("x", "~/.config/foo", &repo_ctx, &["a"]);
-    for policy in POLICIES {
-        let w = world(vec![("/home/u/.config/foo", parent.clone())]);
-        let plan = plan_link(std::slice::from_ref(&p), &repo_ctx, policy, w);
-        assert!(
-            matches!(kinds(&plan)[..], [ConflictKind::BlockedParent { .. }]),
-            "{policy:?}: {:?}",
-            plan.conflicts()
-        );
-    }
-}
-
 #[test]
 fn a_hop_that_is_another_packages_target_clashes() {
     let w = world(vec![
