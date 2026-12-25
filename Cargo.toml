@@ -3,6 +3,7 @@ resolver = "3"
 # Each phase adds its crates (see docs/ROADMAP.md).
 members = [
     "crates/shared/kernel",
+    "crates/packages",
 ]
 
 [workspace.package]
@@ -14,6 +15,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # internal modules
 homr-kernel = { path = "crates/shared/kernel" }
+homr-packages = { path = "crates/packages" }
 
 # third party
 thiserror = "2"
