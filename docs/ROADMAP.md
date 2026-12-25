@@ -28,7 +28,7 @@ One pull request: the `ci` check is required on `main`, so CI arrives with the f
 ## Phase 1 — Packages and linking (the stow part)
 1. [x] `packages` domain: `Manifest` (implicit and declared packages, `source`/`files`/`target`/
        `ignore`/`os`, profiles), `Target` (inside `$HOME` only), `Glob`
-2. [ ] the planner: `plan_link` (link / already linked / conflict; `--backup`, `--adopt`; blocked
+2. [x] the planner: `plan_link` (link / already linked / conflict; `--backup`, `--adopt`; blocked
        parents; two packages on one target), `ReadyPlan`, `plan_unlink`, `PackageStatus`
 3. [ ] ports `BrowsePackages`, `LinkPackages` (in); `PackageSource`, `TargetFs`, `SelectionStore`
        (out); `PackagesService` against in-memory fakes
