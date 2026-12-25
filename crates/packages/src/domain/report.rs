@@ -2,7 +2,7 @@
 
 use homr_kernel::{PackageName, ProfileName};
 
-use super::{ConflictPolicy, LinkPlan, PackageStatus, UnlinkPlan, Warning};
+use super::{ConflictPolicy, LinkPlan, PackageStatus, Skipped, UnlinkPlan, Warning};
 
 /// The packages, each file's state, and what to tell the user.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +48,10 @@ pub enum Outcome {
 pub struct LinkReport {
     pub plan: LinkPlan,
     pub outcome: Outcome,
+    /// What the packages' sources hold, or `files` names, that the plan
+    /// leaves out: a name not in the repository, a link in it, the walk's
+    /// limit. Even an applied plan may not be everything that was asked.
+    pub skipped: Vec<(PackageName, Skipped)>,
     pub warnings: Vec<Warning>,
 }
 
@@ -55,5 +59,8 @@ pub struct LinkReport {
 pub struct UnlinkReport {
     pub plan: UnlinkPlan,
     pub outcome: Outcome,
+    /// As for [`LinkReport::skipped`]: links of these files weren't looked
+    /// for, unless the scan found them dangling.
+    pub skipped: Vec<(PackageName, Skipped)>,
     pub warnings: Vec<Warning>,
 }

@@ -236,8 +236,14 @@ Rules (as in revu):
   - `--adopt` moves a **file** that is there into the repository, over the package's copy, then links
     (stow's `--adopt`): `git diff` shows what changed. Directories and foreign links can't be adopted.
 - **Unlink** removes only links that point to the package's own file; anything else at the target is
-  left and reported. Directories that become empty are removed, up to the package's target, never
-  `$HOME` itself.
+  left and reported. A link is removed only if it still reads as it did when planned: one put back
+  pointing elsewhere in the meantime is kept (`Changed`). Directories that become empty are removed,
+  up to the package's target, never `$HOME` itself. A selected package that has left the repository
+  can still be unlinked and dropped: its links are looked for where an undeclared package goes
+  (`~/.config/<name>`), with a warning that a target its old declaration gave isn't searched.
+- **Reports say what was left out.** `link`, `apply` and `unlink` report each package's skipped
+  files (a `files` entry not in the repository, a link in it, the walk's limit) next to the
+  outcome, so "applied" never hides a missed file.
 - **Links of deleted files.** A file deleted from the repository (by a pull or by hand) is no longer
   among a package's files, but its link is still there, dangling. `unlink` finds such links by
   scanning below the package's target: a walk that follows no link and never enters the
@@ -246,8 +252,11 @@ Rules (as in revu):
   place it sits at; other links found are left alone and not reported. Recording the links homr
   makes, with the scan kept as the fallback, is issue #10.
 - **Names in the manifest match exactly.** A declared `source` or `files` entry that the repository
-  has only in another case is refused, naming the real one: on a case-insensitive disk it would
-  open that one anyway, and on Linux nothing. One missing altogether is reported as skipped.
+  has only in another case (any letters, not only ASCII) is refused, naming the real one: on a
+  case-insensitive disk it would open that one anyway, and on Linux nothing. One missing
+  altogether is reported as skipped. The adapter finds each part by its exact name among the
+  directory's entries, never by opening the path, so a name written with the other form of an
+  accent (macOS) is skipped too.
 - **Refresh** (`homr refresh`): `git pull --ff-only`, link what is new, and remove the links of
   files the pull deleted (found as `unlink` finds them; the list of files before the pull is a
   cross-check).

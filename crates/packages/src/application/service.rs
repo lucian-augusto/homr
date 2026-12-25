@@ -1,14 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
 use homr_kernel::{PackageName, ProfileName, RelPath, text};
 
 use crate::domain::{
-    ApplyRequest, ConflictPolicy, LinkPlan, LinkReport, LinkRequest, Located, Manifest, Os,
-    Outcome, Overview, PackageFiles, PackageSpec, PackageStatus, PackagesError, PlanContext,
-    Selection, Skipped, UnlinkReport, UnlinkRequest, Warning, deleted_files, file_states, locate,
-    plan_link, plan_unlink,
+    ApplyRequest, ConflictPolicy, Entry, LinkReport, LinkRequest, Located, Manifest, Os, Outcome,
+    Overview, PackageFiles, PackageSpec, PackageStatus, PackagesError, PlanContext, Selection,
+    Skipped, UnlinkReport, UnlinkRequest, Warning, deleted_files, file_states, locate, plan_link,
+    plan_unlink,
 };
 use crate::port::inbound::{BrowsePackages, LinkPackages};
 use crate::port::outbound::{PackageSource, SelectionStore, TargetFs};
@@ -88,8 +88,18 @@ impl PackagesService {
     /// Issue #7: each declared `source`, and each `files` entry below it,
     /// must match the repository's names exactly. One that is there only in
     /// another case is refused, naming the real one. One that isn't there
-    /// at all shows up later, as skipped.
+    /// at all is in the overview's and each report's `skipped`.
     fn check_case(&self, manifest: &Manifest) -> Result<(), PackagesError> {
+        // Each directory is read once, however many entries sit in it.
+        let mut listed: HashMap<Option<RelPath>, Vec<Entry>> = HashMap::new();
+        let mut list = |dir: Option<&RelPath>| -> Result<Vec<Entry>, PackagesError> {
+            if let Some(entries) = listed.get(&dir.cloned()) {
+                return Ok(entries.clone());
+            }
+            let entries = self.source.entries(dir)?;
+            listed.insert(dir.cloned(), entries.clone());
+            Ok(entries)
+        };
         for (name, spec) in manifest.declared() {
             let mut paths: Vec<(&'static str, RelPath)> = Vec::new();
             if let Some(source) = &spec.source {
@@ -103,7 +113,7 @@ impl PackagesService {
                 paths.push(("file", full));
             }
             for (what, path) in paths {
-                if let Located::OtherCase(real) = locate(&path, |dir| self.source.entries(dir))? {
+                if let Located::OtherCase(real) = locate(&path, &mut list)? {
                     return Err(PackagesError::WrongCase {
                         package: name.clone(),
                         what,
@@ -172,7 +182,7 @@ impl PackagesService {
 
     /// Plan linking `names`, and carry it out unless it is a dry run or has
     /// conflicts. `select` is called on the selection once every step is
-    /// made, and the result saved.
+    /// made, and the result saved. The report says what was left out.
     fn link_names(
         &self,
         loaded: &Loaded,
@@ -180,23 +190,33 @@ impl PackagesService {
         policy: ConflictPolicy,
         dry_run: bool,
         select: impl FnOnce(&mut Selection),
-    ) -> Result<(LinkPlan, Outcome), PackagesError> {
-        let packages = names
-            .iter()
-            .map(|name| self.package(loaded, name).map(|(files, _)| files))
-            .collect::<Result<Vec<_>, _>>()?;
+        warnings: Vec<Warning>,
+    ) -> Result<LinkReport, PackagesError> {
+        let mut packages = Vec::new();
+        let mut skipped = Vec::new();
+        for name in names {
+            let (files, left_out) = self.package(loaded, name)?;
+            packages.push(files);
+            skipped.extend(left_out.into_iter().map(|s| (name.clone(), s)));
+        }
         let plan = plan_link(&packages, &loaded.ctx, policy, |p| self.fs.observe(p));
+        let report = |plan, outcome| LinkReport {
+            plan,
+            outcome,
+            skipped,
+            warnings,
+        };
         if dry_run {
-            return Ok((plan, Outcome::DryRun));
+            return Ok(report(plan, Outcome::DryRun));
         }
         let Ok(ready) = plan.clone().ready() else {
-            return Ok((plan, Outcome::Refused));
+            return Ok(report(plan, Outcome::Refused));
         };
         let mut selection = self.store.load()?;
         self.fs.apply(&ready)?;
         select(&mut selection);
         self.store.save(&selection)?;
-        Ok((plan, Outcome::Applied))
+        Ok(report(plan, Outcome::Applied))
     }
 }
 
@@ -251,33 +271,55 @@ impl LinkPackages for PackagesService {
             }
         }
         let names: BTreeSet<PackageName> = request.packages.iter().cloned().collect();
-        let (plan, outcome) =
-            self.link_names(&loaded, &names, request.policy, request.dry_run, |s| {
-                s.active.extend(names.iter().cloned());
-            })?;
-        Ok(LinkReport {
-            plan,
-            outcome,
-            warnings: loaded.warnings,
-        })
+        self.link_names(
+            &loaded,
+            &names,
+            request.policy,
+            request.dry_run,
+            |s| s.active.extend(names.iter().cloned()),
+            loaded.warnings.clone(),
+        )
     }
 
     fn unlink(&self, request: &UnlinkRequest) -> Result<UnlinkReport, PackagesError> {
         let loaded = self.load()?;
         let mut warnings = loaded.warnings.clone();
+        let selection = self.store.load()?;
+        // Each package once, however often it was named.
+        let names: BTreeSet<PackageName> = request.packages.iter().cloned().collect();
         let mut packages = Vec::new();
+        let mut skipped = Vec::new();
         // Names only a scan gave: their links are reported if removed, not
         // if left (a scan finds links of every kind).
         let mut scanned = BTreeSet::new();
-        for name in &request.packages {
-            let spec = loaded.spec(name)?;
-            let listing = self.source.files(spec)?;
-            let found = PackageFiles::new(name.clone(), spec, &loaded.ctx, listing.files.clone());
+        for name in &names {
+            // A selected package that left the repository is looked for
+            // where an undeclared package goes: its declaration, if it had
+            // one, left with it.
+            let gone;
+            let (spec, files) = match loaded.specs.get(name) {
+                Some(spec) => {
+                    let listing = self.source.files(spec)?;
+                    skipped.extend(listing.skipped.into_iter().map(|s| (name.clone(), s)));
+                    (spec, listing.files)
+                }
+                None if selection.is_active(name) => {
+                    gone = PackageSpec::implicit(name);
+                    (&gone, Vec::new())
+                }
+                None => return Err(PackagesError::UnknownPackage(name.clone())),
+            };
+            let found = PackageFiles::new(name.clone(), spec, &loaded.ctx, files.clone());
+            let dir = found.target_root().to_string_lossy().into_owned();
+            if !loaded.specs.contains_key(name) {
+                warnings.push(Warning::GoneUnlinked {
+                    package: name.clone(),
+                    dir: dir.clone(),
+                });
+            }
             let scan = self.fs.links_below(found.target_root())?;
             if !scan.complete {
-                warnings.push(Warning::ScanIncomplete {
-                    dir: found.target_root().to_string_lossy().into_owned(),
-                });
+                warnings.push(Warning::ScanIncomplete { dir });
             }
             let links: Vec<_> = scan
                 .links
@@ -289,31 +331,29 @@ impl LinkPackages for PackagesService {
                 .collect();
             let deleted = deleted_files(&found, &links);
             scanned.extend(deleted.iter().map(|rel| (name.clone(), rel.clone())));
-            let mut files = listing.files;
+            let mut files = files;
             files.extend(deleted);
             packages.push(PackageFiles::new(name.clone(), spec, &loaded.ctx, files));
         }
         let mut plan = plan_unlink(&packages, &loaded.ctx, |p| self.fs.observe(p));
         plan.left
             .retain(|(p, _)| !scanned.contains(&(p.package.clone(), p.rel.clone())));
+        let report = |plan, outcome| UnlinkReport {
+            plan,
+            outcome,
+            skipped,
+            warnings,
+        };
         if request.dry_run {
-            return Ok(UnlinkReport {
-                plan,
-                outcome: Outcome::DryRun,
-                warnings,
-            });
+            return Ok(report(plan, Outcome::DryRun));
         }
-        let mut selection = self.store.load()?;
+        let mut selection = selection;
         self.fs.remove(&plan.remove)?;
-        for name in &request.packages {
+        for name in &names {
             selection.active.remove(name);
         }
         self.store.save(&selection)?;
-        Ok(UnlinkReport {
-            plan,
-            outcome: Outcome::Applied,
-            warnings,
-        })
+        Ok(report(plan, Outcome::Applied))
     }
 
     fn apply(&self, request: &ApplyRequest) -> Result<LinkReport, PackagesError> {
@@ -322,18 +362,19 @@ impl LinkPackages for PackagesService {
         let selection = self.store.load()?;
         let names = self.wanted(&loaded, &selection, request.profile.as_ref(), &mut warnings)?;
         let profile = request.profile.clone();
-        let (plan, outcome) =
-            self.link_names(&loaded, &names, request.policy, request.dry_run, |s| {
+        self.link_names(
+            &loaded,
+            &names,
+            request.policy,
+            request.dry_run,
+            |s| {
                 if let Some(profile) = profile {
                     s.active = names.clone();
                     s.profile = Some(profile);
                 }
-            })?;
-        Ok(LinkReport {
-            plan,
-            outcome,
+            },
             warnings,
-        })
+        )
     }
 }
 

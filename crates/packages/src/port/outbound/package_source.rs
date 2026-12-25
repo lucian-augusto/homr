@@ -13,7 +13,12 @@ pub trait PackageSource: Send + Sync {
 
     /// A package's files, relative to its source: those in `files` (a
     /// directory there stands for everything below it), else everything
-    /// below `source`. Links in the repository are never followed, and the
-    /// walk is bounded; what it passes over is in [`Listing::skipped`].
+    /// below `source`. Each part of `source` and of a `files` entry is
+    /// found by its exact name among the directory's entries, never by
+    /// opening the path: on a case-insensitive disk, `Kitty` or a
+    /// differently written accent would open another name. One not found
+    /// so is [`crate::domain::SkipReason::NotFound`]. Links in the
+    /// repository are never followed, and the walk is bounded; what it
+    /// passes over is in [`Listing::skipped`].
     fn files(&self, spec: &PackageSpec) -> Result<Listing, PackagesError>;
 }

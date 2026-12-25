@@ -44,8 +44,11 @@ pub enum Located {
 }
 
 /// Find `path` part by part, exactly. `list` gives the entries of a
-/// directory of the repository (`None` for its root). Never ignores case on
-/// its own: on Linux, `Kitty/` and `kitty/` can both exist.
+/// directory of the repository (`None` for its root). Case is ignored only
+/// to suggest the real name, never to accept one: on Linux, `Kitty/` and
+/// `kitty/` can both exist. A name that differs otherwise (macOS's two ways
+/// of writing an accent) is `Missing`, and [`crate::port::outbound::PackageSource::files`]
+/// doesn't open it either.
 pub fn locate<E>(
     path: &RelPath,
     mut list: impl FnMut(Option<&RelPath>) -> Result<Vec<Entry>, E>,
@@ -64,7 +67,8 @@ pub fn locate<E>(
             );
             continue;
         }
-        let Some(real) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(part)) else {
+        let folded = part.to_lowercase();
+        let Some(real) = entries.iter().find(|e| e.name.to_lowercase() == folded) else {
             return Ok(Located::Missing);
         };
         let mut shown: Vec<&str> = dir.iter().flat_map(RelPath::parts).collect();
@@ -81,7 +85,7 @@ mod tests {
 
     fn tree(path: Option<&RelPath>) -> Result<Vec<Entry>, ()> {
         let names: &[&str] = match path.map(RelPath::as_str) {
-            None => &["kitty", "nvim", "Notes"],
+            None => &["kitty", "nvim", "Notes", "école"],
             Some("nvim") => &["lua", "init.lua"],
             Some("nvim/lua") => &["plugins"],
             _ => &[],
@@ -109,6 +113,8 @@ mod tests {
             Located::OtherCase("nvim/lua/plugins".into())
         );
         assert_eq!(at("notes"), Located::OtherCase("Notes".into()));
+        // Not only ASCII letters have a case (review of #11, finding 5).
+        assert_eq!(at("École"), Located::OtherCase("école".into()));
         assert_eq!(at("vim"), Located::Missing);
         assert_eq!(at("nvim/lua/themes"), Located::Missing);
     }
