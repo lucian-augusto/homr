@@ -29,12 +29,21 @@ pub enum Observed {
     Link {
         /// Where it points, as written in the link (maybe relative).
         dest: PathBuf,
-        /// Every place the link leads through, in order, each as a *real*
-        /// path: its directory canonical (links met along the way followed,
-        /// `..` resolved), only its last part as written. So a chain through
-        /// the repository shows here even when it ends outside it, and even
-        /// when it was written through another link (`~/code/dotfiles/foo`
-        /// with `~/code -> /data/code` is the hop `/data/code/dotfiles/foo`).
+        /// Every link the chain traverses and every place it leads, in
+        /// order, each as a *real* path (its directory canonical, `..`
+        /// resolved, only its last part as written):
+        /// - each link's own destination, as a link of the chain is reached;
+        /// - the real place of **every link met in a directory part** of a
+        ///   destination, before it is followed, not only links at the end.
+        ///
+        /// So a chain through the repository shows here even when it ends
+        /// outside it, however it was written: with `~/code -> /data/code`,
+        /// the repository at `/data/code/dotfiles`, and its directory `d` a
+        /// link to `/data/shared`, a link to `~/code/dotfiles/d/foo` has the
+        /// hops `/data/code/dotfiles/d` (the link `d` itself) and
+        /// `/data/shared/foo`. The adapter computes them one path part at a
+        /// time: canonicalising a destination in one call loses the links in
+        /// the middle.
         hops: Vec<PathBuf>,
         /// Where it leads in the end (canonical), if it leads anywhere.
         resolved: Option<PathBuf>,
