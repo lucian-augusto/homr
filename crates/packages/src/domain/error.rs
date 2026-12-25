@@ -60,6 +60,14 @@ pub enum PackagesError {
     /// adapter never overwrites, so nothing was lost.
     #[error("{path} changed since homr looked at it; nothing there was overwritten")]
     Changed { path: String },
+    /// Two targets of one plan differ only in case: on a case-insensitive
+    /// disk they are one file, so the second link would fail halfway
+    /// through. Refused before any change.
+    #[error(
+        "{a} and {b} differ only in case, and may be one file on this disk; \
+         nothing was changed"
+    )]
+    CaseClash { a: String, b: String },
     /// Applying stopped at a failure. The steps before it were made; none
     /// after it.
     #[error("stopped after {done} of {total} changes: {cause}")]

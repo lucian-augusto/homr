@@ -751,3 +751,25 @@ fn a_relative_link_is_read_against_its_real_directory() {
     let plan = plan_unlink(&[p], &repo_ctx, w);
     assert_eq!(plan.remove.len(), 1);
 }
+
+/// What homr may not look at is never taken for nothing, nor moved aside:
+/// at the target, a conflict no flag resolves; above it, a blocked way.
+#[test]
+fn what_cannot_be_read_is_never_touched() {
+    let at_target = world(vec![("/home/u/.config/x/a", Observed::Unreadable)]);
+    for policy in POLICIES {
+        let plan = plan_link(&[pkg("x", &["a"])], &ctx(), policy, &at_target);
+        assert_eq!(
+            kinds(&plan),
+            [&ConflictKind::Occupied(Observed::Unreadable)],
+            "{policy:?}"
+        );
+        assert!(!plan.conflicts()[0].kind.resolvable());
+    }
+    let above = world(vec![("/home/u/.config/x", Observed::Unreadable)]);
+    let plan = plan_link(&[pkg("x", &["a"])], &ctx(), ConflictPolicy::Backup, above);
+    assert!(matches!(
+        kinds(&plan)[..],
+        [ConflictKind::BlockedParent { .. }]
+    ));
+}

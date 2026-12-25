@@ -53,6 +53,9 @@ pub enum Observed {
     },
     /// A socket, device or fifo.
     Other,
+    /// Something homr may not look at (permission denied): never taken for
+    /// nothing, never moved aside.
+    Unreadable,
 }
 
 impl Observed {
@@ -64,6 +67,7 @@ impl Observed {
             Self::Dir => "a directory".into(),
             Self::Link { dest, .. } => format!("a link to {}", show(dest)),
             Self::Other => "a special file".into(),
+            Self::Unreadable => "something homr isn't allowed to look at".into(),
         }
     }
 }
@@ -239,7 +243,10 @@ impl ConflictKind {
     /// Whether `--backup` or `--adopt` could resolve it: `Occupied` by one
     /// or both, `CannotAdopt` by `--backup`.
     pub fn resolvable(&self) -> bool {
-        matches!(self, Self::Occupied(_) | Self::CannotAdopt(_))
+        match self {
+            Self::Occupied(o) | Self::CannotAdopt(o) => *o != Observed::Unreadable,
+            _ => false,
+        }
     }
 }
 
@@ -363,6 +370,11 @@ pub fn plan_link(
         }
         match (observed, policy) {
             (Observed::Missing, _) => plan.steps.push(Step::Link(placement)),
+            // Neither moved aside nor adopted: homr can't see what it is.
+            (Observed::Unreadable, _) => plan.conflicts.push(Conflict {
+                placement,
+                kind: ConflictKind::Occupied(Observed::Unreadable),
+            }),
             (observed, ConflictPolicy::Refuse) => plan.conflicts.push(Conflict {
                 placement,
                 kind: ConflictKind::Occupied(observed),

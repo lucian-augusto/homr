@@ -254,10 +254,11 @@ impl SelectionStore for FakeStore {
         Ok(self.get())
     }
 
-    fn save(&self, selection: &Selection) -> Result<(), PackagesError> {
-        *self.selection.lock().unwrap() = selection.clone();
+    fn update(&self, change: &mut dyn FnMut(&mut Selection)) -> Result<Selection, PackagesError> {
+        let mut selection = self.selection.lock().unwrap();
+        change(&mut selection);
         *self.saves.lock().unwrap() += 1;
-        Ok(())
+        Ok(selection.clone())
     }
 }
 

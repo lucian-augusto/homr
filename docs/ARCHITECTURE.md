@@ -231,10 +231,21 @@ Rules (as in revu):
 
 - **Conflicts** stop the whole command before anything changes, and every one is listed. Two opt-in
   ways out:
-  - `--backup` moves what is there to `$XDG_STATE_HOME/homr/backups/<UTC time>/<path under ~>`, then links.
-    Nothing is ever deleted.
+  - `--backup` moves what is there aside, next to it, then links: `kitty.conf` becomes
+    `kitty.conf.homr-backup` (or `.homr-backup.1`, `.2`… if that is taken). One rename, on the same
+    disk and in a folder the plan has already checked, so its mode is kept, nothing is copied, and
+    the backup is where you'd look for it. Nothing is ever deleted.
   - `--adopt` moves a **file** that is there into the repository, over the package's copy, then links
     (stow's `--adopt`): `git diff` shows what changed. Directories and foreign links can't be adopted.
+    Across disks the file is copied (mode kept) and then removed.
+  - Neither touches what homr may not look at (permission denied): that is a conflict no flag
+    resolves, as a parent it is a blocked way, and never taken for nothing.
+- **Applying** checks every step again right before making it: a link is made with `symlink(2)` and
+  a file moved with a rename that refuses an existing destination (`renameat2(RENAME_NOREPLACE)`,
+  `renameatx_np(RENAME_EXCL)` on macOS), so what appeared since the plan is never overwritten, and
+  what is there to move aside must still be what the plan saw. Two targets that differ only in case
+  are refused before any change: on a case-insensitive disk they are one file. A failure stops
+  applying and says how many steps were made.
 - **Unlink** removes only links that point to the package's own file; anything else at the target is
   left and reported. A link is removed only if it still reads as it did when planned: one put back
   pointing elsewhere in the meantime is kept (`Changed`). Directories that become empty are removed,
@@ -354,7 +365,10 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    bidi controls, zero-width and tag characters are dropped from file names, package names from the
    repository, and everything git prints. git's output is captured and filtered, never passed through;
    prompts for passwords and passphrases go to the terminal directly, as git and ssh open it themselves.
-9. *State is private.* `~/.local/state/homr` is created 0700; backups keep their modes.
+9. *State is private.* `~/.local/state/homr` is created 0700 (a link there is refused) and
+   `state.toml` 0600, written to a new file and renamed into place. It is changed under a lock
+   (`flock` on `state.lock`), so two homr processes can't lose each other's change. Backups keep
+   their modes.
 
 **Not defended.** Someone who can already write to your home directory (they could edit `~/.zshrc`
 themselves); a race in which another process swaps a directory for a link between homr's check and
