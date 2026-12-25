@@ -132,6 +132,11 @@ impl PackageFiles {
         &self.files
     }
 
+    /// Where its files go, as written (`$HOME` joined with the target).
+    pub fn target_root(&self) -> &Path {
+        &self.target_root
+    }
+
     pub fn placements(&self) -> impl Iterator<Item = Placement> + '_ {
         self.files.iter().map(|rel| Placement {
             package: self.name.clone(),
@@ -559,10 +564,29 @@ pub struct UnlinkPlan {
     pub blocked: Vec<(Placement, ConflictKind)>,
 }
 
+/// Files of `package` the repository no longer holds, named by the links
+/// found below its target (issue #9): a *dangling* link at
+/// `<target>/<path>` whose `<path>` isn't among the package's files. Only
+/// names: [`plan_unlink`] still decides whether each link is the
+/// package's, and leaves it if not.
+pub fn deleted_files(package: &PackageFiles, found: &[(PathBuf, Observed)]) -> Vec<RelPath> {
+    let mut names: Vec<RelPath> = found
+        .iter()
+        .filter(|(_, o)| matches!(o, Observed::Link { resolved: None, .. }))
+        .filter_map(|(path, _)| {
+            let rel = path.strip_prefix(&package.target_root).ok()?.to_str()?;
+            RelPath::new(rel).ok()
+        })
+        .filter(|rel| !package.files.contains(rel))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Plan removing the links of `packages`' files. A file a pull deleted is
-/// seen only if the caller names it (where those names come from is the
-/// service's to decide, issue #9); its link then dangles, and still counts
-/// as the package's.
+/// seen only if the caller names it ([`deleted_files`]); its link then
+/// dangles, and still counts as the package's.
 pub fn plan_unlink(
     packages: &[PackageFiles],
     ctx: &PlanContext,

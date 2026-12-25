@@ -2,15 +2,28 @@
 //! what is already there. Pure: adapters observe the world, the domain
 //! decides, the application service applies the decision.
 
+mod error;
+mod found;
 mod glob;
 mod manifest;
 mod plan;
+mod report;
+mod selection;
 mod status;
+mod warning;
 
+pub use error::PackagesError;
+pub use found::{Entry, Listing, Located, Scan, locate};
 pub use glob::Glob;
 pub use manifest::{Manifest, ManifestError, Os, PackageSpec, Target};
 pub use plan::{
     Conflict, ConflictKind, ConflictPolicy, LinkPlan, Observed, PackageFiles, Placement,
-    PlanContext, ReadyPlan, Step, UnlinkPlan, file_states, plan_link, plan_unlink, show,
+    PlanContext, ReadyPlan, Step, UnlinkPlan, deleted_files, file_states, plan_link, plan_unlink,
+    show,
 };
+pub use report::{
+    ApplyRequest, LinkReport, LinkRequest, Outcome, Overview, UnlinkReport, UnlinkRequest,
+};
+pub use selection::Selection;
 pub use status::{FileState, PackageStatus, SkipReason, Skipped, Summary};
+pub use warning::Warning;

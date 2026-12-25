@@ -238,8 +238,19 @@ Rules (as in revu):
 - **Unlink** removes only links that point to the package's own file; anything else at the target is
   left and reported. Directories that become empty are removed, up to the package's target, never
   `$HOME` itself.
-- **Refresh** (`homr refresh`): note each active package's files, `git pull --ff-only`, link what is
-  new, and remove the links of files the pull deleted (they now dangle into the repository).
+- **Links of deleted files.** A file deleted from the repository (by a pull or by hand) is no longer
+  among a package's files, but its link is still there, dangling. `unlink` finds such links by
+  scanning below the package's target: a walk that follows no link and never enters the
+  repository, bounded like the repository's walk (it warns when it stops early). Only a *dangling*
+  link names a deleted file, and it is removed only if it points to `<repo>/<source>/<path>` for the
+  place it sits at; other links found are left alone and not reported. Recording the links homr
+  makes, with the scan kept as the fallback, is issue #10.
+- **Names in the manifest match exactly.** A declared `source` or `files` entry that the repository
+  has only in another case is refused, naming the real one: on a case-insensitive disk it would
+  open that one anyway, and on Linux nothing. One missing altogether is reported as skipped.
+- **Refresh** (`homr refresh`): `git pull --ff-only`, link what is new, and remove the links of
+  files the pull deleted (found as `unlink` finds them; the list of files before the pull is a
+  cross-check).
 
 ### Selection and profiles
 
