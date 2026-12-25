@@ -109,15 +109,16 @@ jobs:
       #   variables fail. no_proxy names a host nothing uses, so a runner's
       #   own exceptions can't turn this off.
       # Neither stops a program that opens sockets itself and ignores proxies.
-      - run: cargo test --workspace --locked --offline
+      # The lowercase names are exported in the script: Actions treats `env:`
+      # keys as case-insensitive, so it refuses both spellings there.
+      - run: |
+          export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" no_proxy="$NO_PROXY"
+          cargo test --workspace --locked --offline
         env:
           GIT_ALLOW_PROTOCOL: file
           HTTP_PROXY: http://127.0.0.1:9
           HTTPS_PROXY: http://127.0.0.1:9
           NO_PROXY: example.invalid
-          http_proxy: http://127.0.0.1:9
-          https_proxy: http://127.0.0.1:9
-          no_proxy: example.invalid
 
   # Broken or private doc links fail, like clippy warnings.
   doc:
