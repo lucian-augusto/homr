@@ -321,17 +321,19 @@ impl LinkPackages for PackagesService {
                 None if selection.is_active(name) => {
                     implicit = PackageSpec::implicit(name);
                     let why = loaded.manifest.absence(name, &loaded.top_dirs);
-                    if let Absence::Claimed(by) = &why {
-                        let theirs = &loaded.specs[by];
-                        if theirs.source == implicit.source && theirs.target == implicit.target {
-                            // Same folder, same target: the links there are `by`'s
-                            // now. Leave them; the name is only dropped.
-                            warnings.push(Warning::TakenOver {
-                                package: name.clone(),
-                                by: by.clone(),
-                            });
-                            continue;
-                        }
+                    // A declared package with the same folder and target
+                    // owns the links there now: leave them, and only drop
+                    // the name. Any of them, not only the first claimer:
+                    // several packages may share a source.
+                    let owner = loaded.manifest.declared().iter().find(|(_, theirs)| {
+                        theirs.source == implicit.source && theirs.target == implicit.target
+                    });
+                    if let Some((by, _)) = owner {
+                        warnings.push(Warning::TakenOver {
+                            package: name.clone(),
+                            by: by.clone(),
+                        });
+                        continue;
                     }
                     let files = match why {
                         Absence::Missing => Vec::new(),
