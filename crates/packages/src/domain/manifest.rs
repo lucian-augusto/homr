@@ -178,6 +178,17 @@ impl Manifest {
                      homr won't link the whole repository"
                 )));
             }
+            let ignored = spec.files.iter().flatten().find(|f| {
+                f.parts()
+                    .any(|part| spec.ignore.iter().any(|g| g.matches(part)))
+            });
+            if let Some(file) = ignored {
+                return Err(ManifestError(format!(
+                    "package {name} lists {:?} in `files`, but its own `ignore` leaves it out: \
+                     drop one of the two",
+                    file.display()
+                )));
+            }
             if spec.files.as_ref().is_some_and(Vec::is_empty) {
                 return Err(ManifestError(format!(
                     "package {name} has an empty `files`"
@@ -377,6 +388,24 @@ mod tests {
             assert!(err.is_err(), "{spec:?} accepted");
         }
         let fine = BTreeMap::from([(name("zsh"), root(&[".zshrc", ".gitconfig"]))]);
+        assert!(Manifest::new(vec![], fine, BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn files_and_ignore_cant_contradict_each_other() {
+        let spec = |files: &[&str]| PackageSpec {
+            source: None,
+            files: Some(files.iter().map(|f| RelPath::new(f).unwrap()).collect()),
+            target: Target::home(),
+            ignore: vec![Glob::new("*.bak").unwrap()],
+            os: vec![],
+        };
+        for files in [&["a.bak"][..], &["dir.bak/a"], &[".zshrc", "x/old.bak"]] {
+            let declared = BTreeMap::from([(name("x"), spec(files))]);
+            let err = Manifest::new(vec![], declared, BTreeMap::new()).unwrap_err();
+            assert!(err.0.contains("ignore"), "{err}");
+        }
+        let fine = BTreeMap::from([(name("x"), spec(&[".zshrc", "a.conf"]))]);
         assert!(Manifest::new(vec![], fine, BTreeMap::new()).is_ok());
     }
 

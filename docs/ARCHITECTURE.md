@@ -203,7 +203,31 @@ Rules (as in revu):
   | nothing | link |
   | a link to this file (absolute, or relative that resolves here, e.g. from stow) | already linked |
   | a file, a directory, or a link elsewhere | **conflict** |
-  | a parent that is a file, or a link into the repository | **conflict** (can't be resolved by a flag) |
+  | a parent that is a file, a special file, a link to a file, a dangling link, or a link with any hop in the repository | **conflict** (can't be resolved by a flag) |
+  | a target that is, really, inside the repository or holds it, or, somehow, is outside `$HOME` | **conflict** (can't be resolved by a flag) |
+  | two files at the same real place, or one file where another needs a directory (`~/.config/foo` and `~/.config/foo/bar`) | **conflict** (can't be resolved by a flag) |
+
+  The planner works on **real paths**. Walking from `$HOME` to a target, it follows a parent that is
+  a link to a directory (your own layout: a `~/.config` kept on another disk) and keeps track of
+  where it really is. A link is followed only if no hop of it is in the repository: the adapter
+  reports every hop as a *real* path: each destination, and the real place of every link met in
+  the middle of one (the repository's directory `d` swapped for a link shows as `<repo>/d`, though
+  the link reads `~/code/dotfiles/d/foo` and ends outside), its directory canonical and `..`
+  resolved. The adapter walks one path part at a time to find them. The planner also reads the link's
+  own text. Otherwise a repository could
+  turn a file homr linked (`~/.config/foo -> <repo>/foo`) into a link to a directory anywhere, and
+  choose where homr writes. Every check against the repository uses the real path: a target written
+  as `~/code/dotfiles/x`, with `~/code` linked to the repository's parent, is inside it; a target
+  named `projects`, with the repository at `~/projects/dotfiles`, holds it (`--backup` would move
+  the repository). Two packages reaching one file through different links clash, and so does a file
+  placed where another package's way goes through a link (at the link, or at one of its hops).
+  `$HOME` and the repository are given to the planner canonical. `unlink` touches nothing on a way
+  that linking would refuse: through a folded stow link, "the link at the target" is the
+  repository's own file.
+- **What gets linked.** A file with an ignored or never-linked name in *any* of its parts
+  (`sub/.git/config`, `old.bak/x` with `ignore = ["*.bak"]`) is dropped when the package's files are
+  placed, whatever found them. A `files` entry that the package's own `ignore` matches is refused
+  when the manifest is read: neither silently wins.
 
 - **Conflicts** stop the whole command before anything changes, and every one is listed. Two opt-in
   ways out:
@@ -263,12 +287,18 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
 
 **Defences.**
 
-1. *Nothing outside `$HOME`.* Targets are `RelPath`s joined to `$HOME`: no absolute paths, no `..`,
-   checked when the manifest is read (kernel). Package names can't contain a separator.
+1. *Nothing outside `$HOME`, as the manifest says it.* Targets are `RelPath`s joined to `$HOME`: no
+   absolute paths, no `..`, checked when the manifest is read (kernel). Package names can't contain a
+   separator. The planner refuses a target outside `$HOME`, and one that is, really, inside the
+   repository or holds it, all the same. (Your own links among the parents are followed: see 2.)
 2. *Never write through a link we didn't expect.* Each directory on the way to a target is inspected
-   without following links; a parent that is a link into the repository is a conflict, so a folded
-   stow link can't make homr write into the repository. Links are created with `symlink(2)`, which
-   fails if anything appeared at the target since it was planned: no overwrite, ever.
+   without following links. A parent that is a link is followed only if it leads to a directory and
+   no hop of it is in the repository; a link to a file, to nowhere, or through the repository is a
+   conflict. So neither a folded stow link nor a file of the repository turned into a link to a
+   directory can make homr write into the repository, or where the repository chooses. The checks
+   against the repository are made on the real path the walk arrives at. Links are created with
+   `symlink(2)`, which fails if anything appeared at the target since it was planned: no overwrite,
+   ever.
 3. *Never delete your data.* Conflicts stop the command by default. `--backup` renames, `--adopt`
    renames into the repository (in git's reach). `unlink` removes only a link whose target is the
    package's file, checked again right before removing.
