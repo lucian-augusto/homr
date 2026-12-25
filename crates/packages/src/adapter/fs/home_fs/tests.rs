@@ -485,3 +485,51 @@ fn a_copy_is_private_until_its_mode_is_set() {
         assert!(copy_new(&from, &to).is_err(), "never over an existing file");
     }
 }
+
+// --- Review of #12, round 2 ----------------------------------------------------
+
+/// Finding 1: a copy that fails never deletes a file it didn't make, and
+/// deletes the partial one it did.
+#[test]
+fn a_failed_copy_deletes_only_its_own_file() {
+    let w = World::new();
+    let from = w.at("from");
+    fs::write(&from, "mine").unwrap();
+    let theirs = w.at("theirs");
+    fs::write(&theirs, "someone else's").unwrap();
+    // The destination exists; the source can't be read.
+    assert!(copy_new(&from, &theirs).is_err());
+    assert!(copy_new(&w.at("no-such-file"), &theirs).is_err());
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), "someone else's");
+    // A folder opens, but can't be read: the copy made is deleted.
+    w.dir("a-folder");
+    let partial = w.at("partial");
+    assert!(copy_new(&w.at("a-folder"), &partial).is_err());
+    assert!(!partial.exists(), "the partial copy was deleted");
+}
+
+/// Finding 2: an adoption blocked by an earlier one's leftover names the
+/// leftover, and leaves both files alone.
+#[test]
+fn an_adoption_blocked_by_a_leftover_names_it() {
+    let w = World::new();
+    w.file("home/u/dotfiles/zsh/.zshrc");
+    fs::write(w.at("home/u/dotfiles/zsh/..zshrc.homr-adopt"), "earlier").unwrap();
+    fs::create_dir_all(w.at("home/u/.config/zsh")).unwrap();
+    fs::write(w.at("home/u/.config/zsh/.zshrc"), "mine").unwrap();
+    let fs = w.fs();
+    let ready = w
+        .plan(&fs, "zsh", &[".zshrc"], ConflictPolicy::Adopt)
+        .ready()
+        .unwrap();
+    let message = fs.apply(&ready).unwrap_err().to_string();
+    assert!(message.contains("..zshrc.homr-adopt"), "{message}");
+    assert_eq!(
+        fs::read_to_string(w.at("home/u/.config/zsh/.zshrc")).unwrap(),
+        "mine"
+    );
+    assert_eq!(
+        fs::read_to_string(w.at("home/u/dotfiles/zsh/..zshrc.homr-adopt")).unwrap(),
+        "earlier"
+    );
+}

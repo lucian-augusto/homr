@@ -369,6 +369,28 @@ pub fn plan_link(
             }
         }
     }
+    // And one inside a place that differs from another's only in case
+    // (`App/a` against `app/a/b`): an exact match is `NestedTarget`'s.
+    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+    for (i, (_, r)) in routed.iter().enumerate() {
+        let mut on_the_way = r
+            .real_target
+            .ancestors()
+            .skip(1)
+            .chain(r.passed.iter().flat_map(|p| p.ancestors()));
+        let near = on_the_way.find_map(|a| {
+            folded
+                .get(&fold(a))
+                .filter(|(at, _)| *at != a)
+                .map(|(at, other)| (*at, *other))
+        });
+        if let Some((at, other)) = near {
+            clashes.entry(i).or_insert(ConflictKind::CaseOnly {
+                other: other.clone(),
+                at: at.to_path_buf(),
+            });
+        }
+    }
     for (i, (_, r)) in routed.iter().enumerate() {
         // Above the real target, or at or above a link the walk went through.
         let mut on_the_way = r

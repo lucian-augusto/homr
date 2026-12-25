@@ -272,24 +272,19 @@ fn the_walk_is_bounded_by_every_entry_it_reads() {
     assert_eq!(count(SkipReason::TooMany), 1, "{listing:?}");
     assert!(count(SkipReason::SymlinkInRepo) < 10, "stopped early");
 
-    // An entry named twice is walked once: `empty00` and `empty01` read
-    // two entries in all (each its `inner`), within a limit of 2.
+    // An entry named twice is walked once: a missing one is reported once.
     let twice = PackageSpec {
-        files: Some(vec![rel("empty00"), rel("empty00"), rel("empty01")]),
+        files: Some(vec![rel("gone"), rel("gone"), rel("empty00")]),
         ..with_source("x")
     };
-    let too_many = |limit| {
-        repo.source()
-            .with_limit(limit)
-            .files(&twice)
-            .unwrap()
-            .skipped
-            .iter()
-            .any(|s| s.reason == SkipReason::TooMany)
-    };
-    assert!(!too_many(2), "walked once each");
-    // One budget across every entry.
-    assert!(too_many(1));
+    let listing = repo.source().files(&twice).unwrap();
+    assert_eq!(
+        listing.skipped,
+        [Skipped {
+            path: "gone".into(),
+            reason: SkipReason::NotFound,
+        }]
+    );
 }
 
 /// Finding 3: a file left by an adoption that stopped halfway is never
@@ -299,4 +294,57 @@ fn a_file_left_by_an_adoption_is_not_listed() {
     let repo = Repo::new(&["zsh/.zshrc", "zsh/..zshrc.homr-adopt"]);
     let listing = repo.source().files(&with_source("zsh")).unwrap();
     assert_eq!(files(&listing), [".zshrc"]);
+    // Review of #12 round 2, finding 2: but it is shown, as it may be the
+    // user's only copy.
+    assert_eq!(
+        listing.skipped,
+        [Skipped {
+            path: "..zshrc.homr-adopt".into(),
+            reason: SkipReason::HalfAdopted,
+        }]
+    );
+}
+
+/// Review of #12 round 2, finding 3: looking up `files` names reads from
+/// the same budget, and stops when it runs out; the limit at the top
+/// folder is shown as `.`.
+#[test]
+fn looking_up_names_counts_against_the_limit() {
+    let repo = Repo::new(&[]);
+    fs::create_dir(repo.path("x")).unwrap();
+    for i in 0..30 {
+        fs::write(repo.path(&format!("x/f{i:02}")), "").unwrap();
+    }
+    let missing = PackageSpec {
+        files: Some((0..10).map(|i| rel(&format!("gone{i}"))).collect()),
+        ..with_source("x")
+    };
+    let listing = repo.source().with_limit(50).files(&missing).unwrap();
+    let reasons: Vec<_> = listing.skipped.iter().map(|s| s.reason).collect();
+    let too_many = reasons
+        .iter()
+        .filter(|r| **r == SkipReason::TooMany)
+        .count();
+    assert_eq!(too_many, 1, "said once, then no more looking: {listing:?}");
+    assert!(
+        reasons
+            .iter()
+            .filter(|r| **r == SkipReason::NotFound)
+            .count()
+            < 3,
+        "it stopped looking: {listing:?}"
+    );
+    // Without names, the limit is hit in the source itself: shown as `.`.
+    let listing = repo
+        .source()
+        .with_limit(5)
+        .files(&with_source("x"))
+        .unwrap();
+    assert!(
+        listing
+            .skipped
+            .iter()
+            .any(|s| s.path == "." && s.reason == SkipReason::TooMany),
+        "{listing:?}"
+    );
 }
