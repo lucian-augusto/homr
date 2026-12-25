@@ -176,7 +176,11 @@ Rules (as in revu):
   ```
 
   Unknown keys are refused, so a misspelt `targte` doesn't silently link into `~/.config`.
-  `.git`, `.DS_Store` and `homr.toml` are never linked.
+  `.git`, `.DS_Store` and `homr.toml` are never linked, and a `source` or `files` entry that names
+  one (`files = [".git"]`, `source = "zsh/.git"`) is refused when the manifest is read.
+- A declared package whose `source` *is* a top-level directory takes the place of that directory's
+  implicit package (`[packages.term] source = "kitty"`: no `kitty` package besides). A source deeper
+  down (`source = "nvim/lua"`) doesn't: `nvim` stays a package of its own.
 - **Scripts are never run.** A repository's setup scripts (installing Homebrew, `chsh`, `curl … | sh`)
   are its own business: homr links files and nothing else. Opt-in hooks are a late phase, and always
   ask first, showing the command (see the roadmap).
