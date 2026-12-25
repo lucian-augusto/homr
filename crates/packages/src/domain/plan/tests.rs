@@ -773,3 +773,31 @@ fn what_cannot_be_read_is_never_touched() {
         [ConflictKind::BlockedParent { .. }]
     ));
 }
+
+/// Review of #12, finding 5: targets that differ only in case are a
+/// conflict in the plan itself (so a dry run shows it), already-linked
+/// ones included.
+#[test]
+fn targets_differing_only_in_case_clash_in_the_plan() {
+    let a = pkg_to("a", "~/.config/App", &ctx(), &["x"]);
+    let b = pkg_to("b", "~/.config/app", &ctx(), &["x"]);
+    let plan = plan_link(
+        &[a.clone(), b.clone()],
+        &ctx(),
+        ConflictPolicy::Backup,
+        world(vec![]),
+    );
+    let case_only = |plan: &LinkPlan| {
+        matches!(plan.conflicts(), [c] if c.placement.package.as_str() == "b"
+            && matches!(&c.kind, ConflictKind::CaseOnly { other, .. } if other.as_str() == "a")
+            && !c.kind.resolvable())
+    };
+    assert!(case_only(&plan), "both missing: {:?}", plan.conflicts());
+
+    let linked = world(vec![(
+        "/home/u/.config/App/x",
+        link("/home/u/dotfiles/a/x"),
+    )]);
+    let plan = plan_link(&[a, b], &ctx(), ConflictPolicy::Backup, linked);
+    assert!(case_only(&plan), "one linked: {:?}", plan.conflicts());
+}

@@ -205,6 +205,10 @@ pub enum ConflictKind {
     /// Another file is placed at a directory on this one's way
     /// (`~/.config/foo` against `~/.config/foo/bar`): both can't be placed.
     NestedTarget { other: PackageName, at: PathBuf },
+    /// Another package's target differs from this one only in case: on a
+    /// case-insensitive disk (macOS's default) they are one file. Refused
+    /// on every system.
+    CaseOnly { other: PackageName, at: PathBuf },
     /// The target isn't below `$HOME`. Can't happen for a target built from
     /// a manifest `Target`; refused rather than assumed.
     OutsideHome,
@@ -232,6 +236,11 @@ impl ConflictKind {
             Self::SameTarget { other } => format!("package {other} links a file here too"),
             Self::NestedTarget { other, at } => format!(
                 "package {other} places a file at {}, on this one's way",
+                show(at)
+            ),
+            Self::CaseOnly { other, at } => format!(
+                "package {other} places a file at {}, which differs from this one only in case: \
+                 on a case-insensitive disk they are one file",
                 show(at)
             ),
             Self::OutsideHome => "it is outside your home directory".into(),
@@ -338,6 +347,25 @@ pub fn plan_link(
             }
             None => {
                 owner.insert(&r.real_target, &placement.package);
+            }
+        }
+    }
+    // Differing only in case is one place on a case-insensitive disk: seen
+    // here, before what is at each target, so an already-linked file
+    // counts and a dry run shows it.
+    let mut folded: HashMap<String, (&Path, &PackageName)> = HashMap::new();
+    for (i, (placement, r)) in routed.iter().enumerate() {
+        let key = r.real_target.to_string_lossy().to_lowercase();
+        match folded.get(&key) {
+            Some((at, other)) if *at != r.real_target.as_path() => {
+                clashes.entry(i).or_insert(ConflictKind::CaseOnly {
+                    other: (*other).clone(),
+                    at: at.to_path_buf(),
+                });
+            }
+            Some(_) => {}
+            None => {
+                folded.insert(key, (&r.real_target, &placement.package));
             }
         }
     }

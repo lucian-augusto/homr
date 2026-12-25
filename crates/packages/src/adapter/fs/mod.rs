@@ -4,8 +4,11 @@
 //! Links are never followed where the contract says so: every walk and
 //! every lookup of a name reads entries with `lstat`, and a name is found
 //! by comparing it with a directory's entries, never by opening the path.
-//! Nothing is ever overwritten: links are made with `symlink(2)`, files
-//! moved with `rename` that refuses an existing destination.
+//! Nothing of the user's is overwritten: links are made with `symlink(2)`,
+//! files moved aside with a `rename` that refuses an existing destination
+//! (a disk without one stops with an error, never overwrites). The one
+//! replacement is adoption's, by design: the user's file takes the place
+//! of the package's copy in the repository.
 
 mod home_fs;
 mod manifest_dto;

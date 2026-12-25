@@ -47,22 +47,42 @@ impl StateFile {
             .ok_or_else(|| state_error(format!("{} has no folder", show(&self.path))))
     }
 
+    /// The folder, if it is there: refused if it is a link or no folder.
+    fn checked_dir(&self) -> Result<&Path, PackagesError> {
+        let dir = self.dir()?;
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => Ok(dir),
+            Ok(_) => Err(state_error(format!(
+                "{} isn't a folder (a link isn't followed)",
+                show(dir)
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
+            Err(e) => Err(PackagesError::io("reading", dir, e)),
+        }
+    }
+
     /// The folder, made if missing (0700), and refused if it is a link.
     fn private_dir(&self) -> Result<&Path, PackagesError> {
-        let dir = self.dir()?;
+        let dir = self.checked_dir()?;
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
             .map_err(|e| PackagesError::io("creating", dir, e))?;
-        let meta = fs::symlink_metadata(dir).map_err(|e| PackagesError::io("reading", dir, e))?;
-        if !meta.is_dir() {
-            return Err(state_error(format!(
-                "{} isn't a folder (a link isn't followed)",
-                show(dir)
-            )));
-        }
-        Ok(dir)
+        self.checked_dir()
+    }
+
+    /// The lock file, opened (made if missing, 0600).
+    fn lock_file(&self) -> Result<File, PackagesError> {
+        let lock_path = self.private_dir()?.join("state.lock");
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| PackagesError::io("opening", &lock_path, e))
     }
 
     fn write(&self, selection: &Selection) -> Result<(), PackagesError> {
@@ -94,6 +114,7 @@ impl StateFile {
 
 impl SelectionStore for StateFile {
     fn load(&self) -> Result<Selection, PackagesError> {
+        self.checked_dir()?;
         let Some(body) = read_capped(&self.path, state_error)? else {
             return Ok(Selection::default());
         };
@@ -119,20 +140,15 @@ impl SelectionStore for StateFile {
         })
     }
 
+    fn prepare(&self) -> Result<(), PackagesError> {
+        self.lock_file().map(drop)
+    }
+
     fn update(&self, change: &mut dyn FnMut(&mut Selection)) -> Result<Selection, PackagesError> {
-        let dir = self.private_dir()?;
-        let lock_path = dir.join("state.lock");
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| PackagesError::io("opening", &lock_path, e))?;
+        let lock = self.lock_file()?;
         // Held until `lock` is dropped, at the end of this call.
         flock(&lock, FlockOperation::LockExclusive)
-            .map_err(|e| PackagesError::io("locking", &lock_path, e.into()))?;
+            .map_err(|e| PackagesError::io("locking", &self.path, e.into()))?;
         let mut selection = self.load()?;
         change(&mut selection);
         self.write(&selection)?;
@@ -206,5 +222,16 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
         let message = StateFile::new(&path).load().unwrap_err().to_string();
         assert!(message.contains("symbolic link"), "{message}");
+
+        // Review of #12, finding 1: a linked folder is refused by every
+        // call, `load` and `prepare` included, not only by `update`.
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, tmp.path().join("linked")).unwrap();
+        let store = StateFile::new(tmp.path().join("linked/state.toml"));
+        assert!(store.load().is_err());
+        assert!(store.prepare().is_err());
+        assert!(store.update(&mut |_| {}).is_err());
+        assert!(!elsewhere.join("state.lock").exists());
     }
 }

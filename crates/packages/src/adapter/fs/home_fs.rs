@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -14,6 +14,10 @@ use crate::domain::{
     Observed, PackagesError, Placement, PlanContext, ReadyPlan, Removal, Scan, Step, show,
 };
 use crate::port::outbound::TargetFs;
+
+/// The suffix of a file on its way into the repository while adopting
+/// (`.<name>.homr-adopt`). The repository's walk never lists one.
+pub(crate) const ADOPTING: &str = ".homr-adopt";
 
 /// Links a chain may pass through before it counts as leading nowhere
 /// (as the kernel's own limit, `ELOOP`).
@@ -233,23 +237,53 @@ fn adopt(p: &Placement) -> Result<(), PackagesError> {
         .ok_or_else(|| PackagesError::changed(&p.source))?
         .to_string_lossy()
         .into_owned();
-    let incoming = p.source.with_file_name(format!(".{name}.homr-adopt"));
+    let incoming = p.source.with_file_name(format!(".{name}{ADOPTING}"));
     let moved = match rename_new(&p.target, &incoming) {
         Ok(()) => true,
         Err(Errno::XDEV) => {
-            copy_new(&p.target, &incoming)?;
+            if let Err(e) = copy_new(&p.target, &incoming) {
+                // A partial copy would block the next try.
+                let _ = fs::remove_file(&incoming);
+                return Err(e);
+            }
             false
         }
         Err(e) => return Err(PackagesError::io("adopting", &p.target, e.into())),
     };
-    fs::rename(&incoming, &p.source).map_err(|e| PackagesError::io("adopting", &incoming, e))?;
+    if let Err(e) = fs::rename(&incoming, &p.source) {
+        if !moved {
+            let _ = fs::remove_file(&incoming);
+            return Err(PackagesError::io("adopting", &p.source, e));
+        }
+        // The user's file goes back where it was; if even that fails, the
+        // error names where it is now.
+        return Err(match rename_new(&incoming, &p.target) {
+            Ok(()) => PackagesError::io("adopting", &p.source, e),
+            Err(back) => PackagesError::io(
+                "adopting (your file is now at this path)",
+                &incoming,
+                back.into(),
+            ),
+        });
+    }
     if !moved {
         fs::remove_file(&p.target).map_err(|e| PackagesError::io("removing", &p.target, e))?;
     }
     Ok(())
 }
 
-/// Copy `from` to a new file `to` (never over an existing one), mode kept.
+/// A new file at `path`, never over an existing one, readable by its owner
+/// only until its final mode is set.
+fn new_private_file(path: &Path) -> io::Result<File> {
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Copy `from` to a new file `to` (never over an existing one), mode kept;
+/// private while it is written.
 fn copy_new(from: &Path, to: &Path) -> Result<(), PackagesError> {
     let mut source = File::open(from).map_err(|e| PackagesError::io("reading", from, e))?;
     let mode = source
@@ -257,11 +291,7 @@ fn copy_new(from: &Path, to: &Path) -> Result<(), PackagesError> {
         .map_err(|e| PackagesError::io("reading", from, e))?
         .permissions()
         .mode();
-    let mut copy = File::options()
-        .write(true)
-        .create_new(true)
-        .open(to)
-        .map_err(|e| PackagesError::io("copying to", to, e))?;
+    let mut copy = new_private_file(to).map_err(|e| PackagesError::io("copying to", to, e))?;
     io::copy(&mut source, &mut copy).map_err(|e| PackagesError::io("copying to", to, e))?;
     copy.set_permissions(fs::Permissions::from_mode(mode))
         .map_err(|e| PackagesError::io("copying to", to, e))?;
@@ -333,9 +363,33 @@ impl TargetFs for HomeFs {
             links: Vec::new(),
             complete: true,
         };
-        match fs::metadata(dir) {
-            Ok(m) if m.is_dir() && !is_repo(&m) => {}
-            _ => return Ok(scan),
+        let skipped = |complete| {
+            Ok(Scan {
+                links: Vec::new(),
+                complete,
+            })
+        };
+        // Where the scan really starts: never in the repository or below
+        // it, through the target's own link or a linked parent.
+        let start = match fs::canonicalize(dir) {
+            Ok(start) => start,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return skipped(true);
+            }
+            Err(_) => return skipped(false),
+        };
+        if fs::canonicalize(&self.repo).is_ok_and(|repo| start.starts_with(repo)) {
+            return skipped(true);
+        }
+        match fs::metadata(&start) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return skipped(true),
+            Err(_) => return skipped(false),
         }
         let mut seen = 0usize;
         let mut pending = vec![(dir.to_path_buf(), 0usize)];
@@ -376,8 +430,10 @@ impl TargetFs for HomeFs {
     }
 
     fn apply(&self, plan: &ReadyPlan) -> Result<(), PackagesError> {
+        // The planner refuses these already (`CaseOnly`); a last check over
+        // every step, those already linked included.
+        no_case_clash(&plan.steps().iter().collect::<Vec<_>>())?;
         let steps: Vec<&Step> = plan.steps().iter().filter(|s| s.changes()).collect();
-        no_case_clash(&steps)?;
         for (done, step) in steps.iter().enumerate() {
             self.one_step(step)
                 .map_err(|cause| partly(done, steps.len(), cause))?;

@@ -286,6 +286,9 @@ fn a_target_that_appeared_since_the_plan_is_not_overwritten() {
     assert!(w.at("home/u/.config/kitty/c").is_dir());
 }
 
+/// The planner refuses targets that differ only in case (`CaseOnly`), so
+/// no ready plan holds them, and nothing is made. (`apply` keeps its own
+/// check as a last line, which no planned `ReadyPlan` can reach.)
 #[test]
 fn targets_differing_only_in_case_are_refused_before_any_change() {
     let w = World::new();
@@ -293,8 +296,15 @@ fn targets_differing_only_in_case_are_refused_before_any_change() {
     w.file("home/u/dotfiles/x/a");
     let fs = w.fs();
     let plan = w.plan(&fs, "x", &["A", "a"], ConflictPolicy::Refuse);
-    let err = fs.apply(&plan.ready().unwrap()).unwrap_err();
-    assert!(matches!(err, PackagesError::CaseClash { .. }), "{err:?}");
+    assert!(
+        matches!(
+            plan.conflicts(),
+            [c] if matches!(c.kind, crate::domain::ConflictKind::CaseOnly { .. })
+        ),
+        "{:?}",
+        plan.conflicts()
+    );
+    assert!(plan.ready().is_err());
     assert!(!w.at("home/u/.config/x").exists(), "nothing was made");
 }
 
@@ -393,4 +403,85 @@ fn the_scan_finds_links_but_follows_none_and_skips_the_repository() {
             .links
             .is_empty()
     );
+}
+
+// --- Review of #12 -------------------------------------------------------------
+
+/// Finding 2: a scan that would start in the repository (through the
+/// target's own link, or a linked parent) finds nothing there; one that
+/// can't look says so.
+#[test]
+fn the_scan_never_starts_in_the_repository_and_says_when_it_could_not_look() {
+    let w = World::new();
+    w.link("home/u/dotfiles/nvim/x", "/nowhere");
+    w.link("home/u/dotfiles/.config/y/z", "/nowhere");
+    w.link("home/u/.config/nvim", w.at("home/u/dotfiles/nvim"));
+    w.link("home/u/.cfg", w.at("home/u/dotfiles/.config"));
+    let fs = w.fs();
+    for dir in ["home/u/.config/nvim", "home/u/.cfg/y"] {
+        let scan = fs.links_below(&w.at(dir)).unwrap();
+        assert!(scan.links.is_empty(), "{dir}: {:?}", scan.links);
+    }
+    w.dir("home/u/.config/locked/inner");
+    let locked = w.at("home/u/.config/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&locked).is_ok();
+    // The folder itself can't be read; one below it can't even be reached.
+    let scan = fs.links_below(&locked);
+    let below = fs.links_below(&locked.join("inner"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    if !readable {
+        assert!(!scan.unwrap().complete, "it couldn't look");
+        assert!(!below.unwrap().complete, "it couldn't reach it");
+    }
+}
+
+/// Finding 3: adopting fails when the package's copy turned into a folder
+/// after the plan; the user's file is back in place, and nothing is left
+/// in the repository.
+#[test]
+fn a_failed_adoption_puts_the_file_back() {
+    let w = World::new();
+    w.file("home/u/dotfiles/zsh/.zshrc");
+    w.file("home/u/.config/zsh/.zshrc");
+    fs::write(w.at("home/u/.config/zsh/.zshrc"), "mine").unwrap();
+    let fs = w.fs();
+    let ready = w
+        .plan(&fs, "zsh", &[".zshrc"], ConflictPolicy::Adopt)
+        .ready()
+        .unwrap();
+    fs::remove_file(w.at("home/u/dotfiles/zsh/.zshrc")).unwrap();
+    fs::create_dir(w.at("home/u/dotfiles/zsh/.zshrc")).unwrap();
+    fs::write(w.at("home/u/dotfiles/zsh/.zshrc/inside"), "").unwrap();
+    assert!(fs.apply(&ready).is_err());
+    assert_eq!(
+        fs::read_to_string(w.at("home/u/.config/zsh/.zshrc")).unwrap(),
+        "mine"
+    );
+    assert!(!w.at("home/u/dotfiles/zsh/..zshrc.homr-adopt").exists());
+}
+
+/// Finding 4: the copy across disks is private while it is written, then
+/// takes the original's mode.
+#[test]
+fn a_copy_is_private_until_its_mode_is_set() {
+    let w = World::new();
+    let fresh = new_private_file(&w.at("fresh")).unwrap();
+    assert_eq!(
+        fresh.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for mode in [0o600, 0o644] {
+        let from = w.at(&format!("from-{mode:o}"));
+        fs::write(&from, "token").unwrap();
+        fs::set_permissions(&from, fs::Permissions::from_mode(mode)).unwrap();
+        let to = w.at(&format!("to-{mode:o}"));
+        copy_new(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "token");
+        assert_eq!(
+            fs::metadata(&to).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert!(copy_new(&from, &to).is_err(), "never over an existing file");
+    }
 }
