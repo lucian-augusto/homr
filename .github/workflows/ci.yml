@@ -1,0 +1,168 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Third-party actions are pinned by commit SHA (supply-chain safety);
+# Dependabot keeps the pins and their version comments up to date.
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Merges into main require the "ci" job at the end, which sums up the
+# others. Changes that only touch documentation skip the lint and test
+# jobs; "ci" still runs, so it never stays pending.
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # to compare with the base of the change
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            range="HEAD^1 HEAD" # the merge commit GitHub builds, against its base
+          else
+            range="$BEFORE $AFTER"
+          fi
+          # If the diff fails (e.g. a new branch has no "before"), run everything.
+          if files=$(git diff --name-only $range); then
+            code=$(printf '%s\n' "$files" | sed '/^$/d' | .github/ci/code-changed.sh)
+          else
+            code=true
+          fi
+          printf 'changed files:\n%s\ncode changed: %s\n' "$files" "$code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  fmt:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # homr runs on Linux and macOS. macOS runners are scarce for free
+        # public repositories (revu saw jobs wait 15 minutes and fail `ci`),
+        # so pull requests test on Linux, and main also on macOS after
+        # every merge.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Everything the tests need is downloaded first, so they run offline.
+      - run: cargo fetch --locked
+      # A dead proxy: homr makes no network calls, and its git tests use a
+      # local bare repository as the remote. Anything that tries the
+      # network fails here. NO_PROXY names a host nothing uses, so a
+      # runner's own exceptions can't turn this off.
+      - run: cargo test --workspace --locked --offline
+        env:
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          NO_PROXY: example.invalid
+
+  # Broken or private doc links fail, like clippy warnings.
+  doc:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # The oldest Rust we support: keep in step with `rust-version` in Cargo.toml.
+  msrv:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --workspace --all-targets --locked
+
+  # Supply chain (deny.toml): RustSec advisories, licenses, crates.io-only
+  # sources. Replaces cargo-audit, whose advisory check it includes.
+  deny:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          # Pinned: a new release can change what fails. Bump by hand
+          # (Dependabot doesn't update tool versions in `with:`).
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check
+
+  # The check merges require. It passes when every other job passed or was
+  # skipped, and fails if any failed or was cancelled, e.g. for lack of a
+  # runner.
+  ci:
+    if: always()
+    needs: [changes, fmt, clippy, doc, test, msrv, deny]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            case $r in
+              success | skipped) ;;
+              *) echo "a job ended with: $r"; exit 1 ;;
+            esac
+          done

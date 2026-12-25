@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+# Each phase adds its crates (see docs/ROADMAP.md).
+members = [
+    "crates/shared/kernel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# internal modules
+homr-kernel = { path = "crates/shared/kernel" }
+
+# third party
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
