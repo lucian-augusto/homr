@@ -428,3 +428,63 @@ fn each_folder_is_read_once_per_package() {
         "the limit is still exact"
     );
 }
+
+// --- Review of #12, round 5 ----------------------------------------------------
+
+/// Finding 2: in the walk too, only a regular file is a leftover; a link or
+/// folder so named takes its usual way. And a leftover named in `files` is
+/// never taken for a package's file.
+#[test]
+fn only_a_regular_file_is_a_leftover_in_the_walk_too() {
+    let repo = Repo::new(&["zsh/..dir.homr-adopt/inside", "zsh/..real.homr-adopt"]);
+    symlink("/nowhere", repo.path("zsh/..link.homr-adopt")).unwrap();
+    let listing = repo.source().files(&with_source("zsh")).unwrap();
+    assert_eq!(files(&listing), ["..dir.homr-adopt/inside"]);
+    let mut skipped: Vec<_> = listing
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason))
+        .collect();
+    skipped.sort_by_key(|(path, _)| *path);
+    assert_eq!(
+        skipped,
+        [
+            ("..link.homr-adopt", SkipReason::SymlinkInRepo),
+            ("..real.homr-adopt", SkipReason::HalfAdopted),
+        ]
+    );
+
+    let named = PackageSpec {
+        files: Some(vec![rel("..real.homr-adopt")]),
+        ..with_source("zsh")
+    };
+    let listing = repo.source().files(&named).unwrap();
+    assert!(listing.files.is_empty(), "{listing:?}");
+    assert_eq!(
+        listing.skipped,
+        [Skipped {
+            path: "..real.homr-adopt".into(),
+            reason: SkipReason::HalfAdopted,
+        }]
+    );
+}
+
+/// Finding 4: overlapping `files` entries report one problem once.
+#[test]
+fn overlapping_entries_report_once() {
+    let repo = Repo::new(&["nvim/lua/init.lua"]);
+    symlink("/nowhere", repo.path("nvim/lua/x")).unwrap();
+    let spec = PackageSpec {
+        files: Some(vec![rel("lua"), rel("lua/x")]),
+        ..with_source("nvim")
+    };
+    let listing = repo.source().files(&spec).unwrap();
+    assert_eq!(files(&listing), ["lua/init.lua"]);
+    assert_eq!(
+        listing.skipped,
+        [Skipped {
+            path: "lua/x".into(),
+            reason: SkipReason::SymlinkInRepo,
+        }]
+    );
+}

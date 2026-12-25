@@ -252,7 +252,9 @@ Rules (as in revu):
   what is there to move aside must still be what the plan saw. A disk without that rename stops with
   an error. Two targets that differ only in case are a conflict of the plan itself (`CaseOnly`), so
   a dry run shows it and an already-linked one counts, and a target inside another's file spelled
-  in another case (`app/a/b` against `App/a`) is one too (`CaseNested`): on a case-insensitive disk they are one file.
+  in another case (`app/a/b` against `App/a`) is one too (`CaseNested`). The comparison is by lowercase only: two spellings of one accent (`é` as one
+  character, or `e` and a combining accent) aren't caught yet, so on a disk that treats them as one
+  name the second link stops applying partway, with nothing overwritten (#14): on a case-insensitive disk they are one file.
   It is refused on Linux too, where `Makefile` and `makefile` could both exist; there is no flag
   around it. A failure stops applying and says how many steps were made.
 - **The state store is checked first.** Before anything in `$HOME` changes, the state folder is

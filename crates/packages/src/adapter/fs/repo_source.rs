@@ -164,6 +164,13 @@ fn read_names(
     Ok(Some(Some(names)))
 }
 
+/// A file left by an adoption that stopped halfway (`.<name>.homr-adopt`):
+/// never one of the package's, but shown, as it may be the user's only
+/// copy. Adoption moves only regular files, so nothing else is one.
+fn is_leftover(name: &str, is_file: bool) -> bool {
+    is_file && name.starts_with('.') && name.ends_with(ADOPTING)
+}
+
 /// How a skipped folder is shown: its path below the source, or `.` for
 /// the source itself.
 fn shown_dir(rel: Option<&RelPath>) -> String {
@@ -198,7 +205,9 @@ impl Walk<'_> {
         // Adoption only ever moves a regular file: anything else, a link on
         // the way included, is no leftover.
         match find_exact(source, &leftover, &mut self.budget)? {
-            Found::File => self.skip(leftover.as_str().to_owned(), SkipReason::HalfAdopted),
+            Found::File if is_leftover(leftover.file_name(), true) => {
+                self.skip(leftover.as_str().to_owned(), SkipReason::HalfAdopted)
+            }
             Found::Stopped => self.stop(leftover.as_str().to_owned()),
             _ => {}
         }
@@ -253,15 +262,13 @@ impl Walk<'_> {
             if self.spec.ignores(&name) {
                 continue;
             }
-            // A file left by an adoption that stopped halfway isn't one of
-            // the package's, but it may be the user's only copy: shown.
-            if name.starts_with('.') && name.ends_with(ADOPTING) {
-                self.skip(shown(&name), SkipReason::HalfAdopted);
-                continue;
-            }
             let kind = entry
                 .file_type()
                 .map_err(|e| PackagesError::io("reading", &entry.path(), e))?;
+            if is_leftover(&name, kind.is_file()) {
+                self.skip(shown(&name), SkipReason::HalfAdopted);
+                continue;
+            }
             let child = match rel {
                 Some(rel) => rel.child(&name),
                 None => RelPath::new(&name),
@@ -357,6 +364,9 @@ impl PackageSource for RepoSource {
                     let named_file = !matches!(found, Found::Dir(_) | Found::Stopped);
                     match found {
                         Found::Dir(path) => walk.dir(&path, Some(file), file.parts().count())?,
+                        Found::File if is_leftover(file.file_name(), true) => {
+                            walk.skip(file.as_str().to_owned(), SkipReason::HalfAdopted)
+                        }
                         Found::File => walk.listing.files.push((*file).clone()),
                         Found::Link => {
                             walk.skip(file.as_str().to_owned(), SkipReason::SymlinkInRepo)
@@ -376,6 +386,11 @@ impl PackageSource for RepoSource {
         }
         walk.listing.files.sort();
         walk.listing.files.dedup();
+        // Overlapping entries (`lua` and `lua/x`) see one thing twice.
+        let mut seen = std::collections::HashSet::new();
+        walk.listing
+            .skipped
+            .retain(|s| seen.insert((s.path.clone(), s.reason)));
         Ok(walk.listing)
     }
 }

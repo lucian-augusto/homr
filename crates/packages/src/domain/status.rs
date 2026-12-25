@@ -30,7 +30,7 @@ impl Skipped {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SkipReason {
     /// A symbolic link inside the repository: never followed.
     SymlinkInRepo,

@@ -271,6 +271,16 @@ fn adopt(p: &Placement) -> Result<(), PackagesError> {
             ),
         });
     }
+    // The user's file was a hard link to the package's copy: a rename
+    // between two names of one file does nothing, and still succeeds. The
+    // temporary name is that same file, so it goes.
+    if let (Ok(left), Ok(placed)) = (
+        fs::symlink_metadata(&incoming),
+        fs::symlink_metadata(&p.source),
+    ) && (left.dev(), left.ino()) == (placed.dev(), placed.ino())
+    {
+        fs::remove_file(&incoming).map_err(|e| PackagesError::io("removing", &incoming, e))?;
+    }
     if !moved {
         fs::remove_file(&p.target).map_err(|e| PackagesError::io("removing", &p.target, e))?;
     }
