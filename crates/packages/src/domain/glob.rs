@@ -19,15 +19,17 @@ impl Glob {
         let pattern: Vec<char> = self.0.chars().collect();
         let name: Vec<char> = name.chars().collect();
         // Classic two-pointer wildcard match with backtracking to the last `*`.
+        // A `*` in the pattern is always a wildcard, so it is tested first:
+        // a name may hold a `*` of its own, which it must not be matched as.
         let (mut p, mut n) = (0, 0);
         let mut star: Option<(usize, usize)> = None;
         while n < name.len() {
-            if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
-                p += 1;
-                n += 1;
-            } else if p < pattern.len() && pattern[p] == '*' {
+            if p < pattern.len() && pattern[p] == '*' {
                 star = Some((p, n));
                 p += 1;
+            } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+                p += 1;
+                n += 1;
             } else if let Some((sp, sn)) = star {
                 p = sp + 1;
                 n = sn + 1;
@@ -71,6 +73,12 @@ mod tests {
         assert!(m("*a*b*", "xxaxxbxx"));
         assert!(m("*", ""));
         assert!(!m("abc", "abcd"));
+        // Names may hold a `*` of their own; the pattern's is still a wildcard.
+        assert!(m("*", "*abc"));
+        assert!(m("*.log", "*x.log"));
+        assert!(m("a*", "a*"));
+        assert!(m("*b", "**b"));
+        assert!(!m("*.log", "*x.txt"));
         assert!(Glob::new("a/b").is_none());
         assert!(Glob::new("").is_none());
         assert!(Glob::new("a\0b").is_none());

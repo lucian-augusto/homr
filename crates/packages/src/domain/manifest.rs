@@ -12,8 +12,10 @@ use super::Glob;
 /// Names never linked, in any package, and never named as a source or file.
 const ALWAYS_IGNORED: [&str; 3] = [".git", ".DS_Store", "homr.toml"];
 
+/// In any case: macOS disks are case-insensitive by default, so `.GIT`
+/// opens `.git` and `Homr.toml` opens `homr.toml`.
 fn is_never_linked(name: &str) -> bool {
-    ALWAYS_IGNORED.contains(&name)
+    ALWAYS_IGNORED.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -192,7 +194,10 @@ impl Manifest {
     /// Every package: those the manifest declares, and each other top-level
     /// directory (`top_dirs`) that isn't hidden, ignored or a declared
     /// package's source. Only a source that *is* a top-level directory
-    /// replaces it: `source = "nvim/lua"` leaves the `nvim` package be.
+    /// replaces it: `[packages.nvim-lua] source = "nvim/lua"` leaves the
+    /// `nvim` package be. A declared package's name always wins, though:
+    /// `[packages.nvim] source = "nvim/lua"` is the `nvim` package, and the
+    /// `nvim/` directory as a whole is no package.
     pub fn packages(&self, top_dirs: &[String]) -> BTreeMap<PackageName, PackageSpec> {
         let claimed: BTreeSet<&str> = self
             .declared
@@ -327,6 +332,22 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_name_wins_over_a_directory_of_the_same_name() {
+        let lua = RelPath::new("nvim/lua").unwrap();
+        let declared = BTreeMap::from([(
+            name("nvim"),
+            PackageSpec {
+                source: Some(lua.clone()),
+                ..PackageSpec::implicit(&name("nvim"))
+            },
+        )]);
+        let m = Manifest::new(vec![], declared, BTreeMap::new()).unwrap();
+        let all = m.packages(&["nvim".to_owned()]);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[&name("nvim")].source, Some(lua));
+    }
+
+    #[test]
     fn git_internals_and_the_manifest_cant_be_named() {
         let root = |files: &[&str]| PackageSpec {
             source: None,
@@ -346,6 +367,10 @@ mod tests {
             in_dir(".git"),
             in_dir("zsh/.git"),
             in_dir("a/.DS_Store"),
+            // Any case: on a case-insensitive disk these open the real thing.
+            root(&[".GIT"]),
+            root(&["Homr.toml"]),
+            in_dir("zsh/.Git"),
         ] {
             let declared = BTreeMap::from([(name("x"), spec.clone())]);
             let err = Manifest::new(vec![], declared, BTreeMap::new());
@@ -379,6 +404,7 @@ mod tests {
         };
         assert!(spec.ignores(".DS_Store"));
         assert!(spec.ignores(".git"));
+        assert!(spec.ignores(".GIT"));
         assert!(spec.ignores("kitty.conf.bak"));
         assert!(!spec.ignores("kitty.conf"));
     }
