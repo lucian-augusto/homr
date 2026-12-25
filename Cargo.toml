@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "crates/shared/kernel",
     "crates/packages",
+    "crates/app",
 ]
 
 [workspace.package]
@@ -18,6 +19,10 @@ homr-kernel = { path = "crates/shared/kernel" }
 homr-packages = { path = "crates/packages" }
 
 # third party
+# Only in the app crate (the binary's errors).
+anyhow = "1"
+# The command line: derive, no colour or terminal detection.
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 thiserror = "2"
 # Safe system calls std lacks: rename without overwriting
 # (renameat2/renameatx_np), flock. No unsafe of ours.

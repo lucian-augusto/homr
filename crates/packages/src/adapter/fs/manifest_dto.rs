@@ -55,10 +55,23 @@ fn rel(path: &str, whose: &str) -> Result<RelPath, ManifestError> {
     RelPath::new(path).map_err(|e| err(format!("{whose}: {e}")))
 }
 
+/// toml's error on one line: where, then what. Its own display quotes the
+/// input over several lines; the message alone may still quote a value, so
+/// it is filtered.
+fn toml_error(source: &str, e: &toml::de::Error) -> String {
+    let message = text::plain(e.message());
+    match e.span() {
+        Some(span) => {
+            let (line, column) = text::position(source, span.start);
+            format!("line {line}, column {column}: {message}")
+        }
+        None => message,
+    }
+}
+
 /// Parse `homr.toml`'s text into the domain's manifest.
 pub(super) fn parse(text_in: &str) -> Result<Manifest, ManifestError> {
-    // toml's message quotes the input: filtered before it is shown.
-    let dto: ManifestDto = toml::from_str(text_in).map_err(|e| err(text::plain(&e.to_string())))?;
+    let dto: ManifestDto = toml::from_str(text_in).map_err(|e| err(toml_error(text_in, &e)))?;
     let ignore = dto
         .ignore
         .iter()
@@ -195,11 +208,20 @@ packages = ["zsh", "doom", "kitty"]
                 message.contains(expected),
                 "{manifest:?}: {message:?} lacks {expected:?}"
             );
+            // One line, nothing hidden.
             assert!(
-                !message.chars().any(|c| c.is_control() && c != '\n'),
+                !message.chars().any(char::is_control),
                 "{manifest:?}: {message:?}"
             );
         }
+        // toml's errors say where, instead of quoting the input.
+        let message = parse("[packages.x]\ntargte = \"~\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.starts_with("line 2, column 1: unknown field"),
+            "{message}"
+        );
         // An escape character is a valid name (the kernel refuses only what
         // could leave the folder): kept as written, shown filtered.
         let m = parse("[packages.x]\nsource = \"\\u001b[31mred\"").unwrap();
