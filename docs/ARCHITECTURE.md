@@ -236,10 +236,35 @@ Rules (as in revu):
   - `--adopt` moves a **file** that is there into the repository, over the package's copy, then links
     (stow's `--adopt`): `git diff` shows what changed. Directories and foreign links can't be adopted.
 - **Unlink** removes only links that point to the package's own file; anything else at the target is
-  left and reported. Directories that become empty are removed, up to the package's target, never
-  `$HOME` itself.
-- **Refresh** (`homr refresh`): note each active package's files, `git pull --ff-only`, link what is
-  new, and remove the links of files the pull deleted (they now dangle into the repository).
+  left and reported. A link is removed only if it still reads as it did when planned: one put back
+  pointing elsewhere in the meantime is kept (`Changed`). Directories that become empty are removed,
+  up to the package's target, never `$HOME` itself. A selected package that is no package now can
+  still be unlinked and dropped. It is taken as an undeclared package: its links are looked for in
+  `~/.config/<name>`, with what its folder holds if the folder is still there. The warning says why
+  it is no package: the folder left (a target its old declaration gave isn't searched), the manifest
+  ignores it, or a declared package takes it as its source. If any package taking it (several may
+  share a source) also has the same target, the links are its own now: unlinking the old name
+  leaves them and only drops the name from the selection, with a warning naming that package. `apply` gives the same reasons for a
+  selected name that is no package.
+- **Reports say what was left out.** `link`, `apply` and `unlink` report each package's skipped
+  files (a `files` entry not in the repository, a link in it, the walk's limit) next to the
+  outcome, so "applied" never hides a missed file.
+- **Links of deleted files.** A file deleted from the repository (by a pull or by hand) is no longer
+  among a package's files, but its link is still there, dangling. `unlink` finds such links by
+  scanning below the package's target: a walk that follows no link and never enters the
+  repository, bounded like the repository's walk (it warns when it stops early). Only a *dangling*
+  link names a deleted file, and it is removed only if it points to `<repo>/<source>/<path>` for the
+  place it sits at; other links found are left alone and not reported. Recording the links homr
+  makes, with the scan kept as the fallback, is issue #10.
+- **Names in the manifest match exactly.** A declared `source` or `files` entry that the repository
+  has only in another case (any letters, not only ASCII) is refused, naming the real one: on a
+  case-insensitive disk it would open that one anyway, and on Linux nothing. One missing
+  altogether is reported as skipped. The adapter finds each part by its exact name among the
+  directory's entries, never by opening the path, so a name written with the other form of an
+  accent (macOS) is skipped too.
+- **Refresh** (`homr refresh`): `git pull --ff-only`, link what is new, and remove the links of
+  files the pull deleted (found as `unlink` finds them; the list of files before the pull is a
+  cross-check).
 
 ### Selection and profiles
 

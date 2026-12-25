@@ -30,8 +30,9 @@ One pull request: the `ci` check is required on `main`, so CI arrives with the f
        `ignore`/`os`, profiles), `Target` (inside `$HOME` only), `Glob`
 2. [x] the planner: `plan_link` (link / already linked / conflict; `--backup`, `--adopt`; blocked
        parents; two packages on one target), `ReadyPlan`, `plan_unlink`, `PackageStatus`
-3. [ ] ports `BrowsePackages`, `LinkPackages` (in); `PackageSource`, `TargetFs`, `SelectionStore`
-       (out); `PackagesService` against in-memory fakes
+3. [x] ports `BrowsePackages`, `LinkPackages` (in); `PackageSource`, `TargetFs`, `SelectionStore`
+       (out); `PackagesService` against in-memory fakes; names in the manifest match exactly (#7);
+       `unlink` finds the links of deleted files by scanning the targets (#9; recorded links: #10)
 4. [ ] `fs` adapter: reading `homr.toml` (64 KiB cap, unknown keys refused), walking without following
        links (100,000 files, depth 64), `Observed` per path, `symlink(2)` with no overwrite, backups,
        adoption (rename, copy + remove across file systems), state file (0700 folder)
