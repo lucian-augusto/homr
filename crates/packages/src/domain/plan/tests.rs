@@ -662,7 +662,7 @@ fn unlink_removes_only_our_links() {
     ]);
     let plan = plan_unlink(&[p], &ctx(), w);
     assert_eq!(plan.remove.len(), 1);
-    assert_eq!(plan.remove[0].rel.as_str(), "mine");
+    assert_eq!(plan.remove[0].placement.rel.as_str(), "mine");
     assert_eq!(plan.left.len(), 2);
 }
 

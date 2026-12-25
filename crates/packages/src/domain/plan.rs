@@ -132,6 +132,11 @@ impl PackageFiles {
         &self.files
     }
 
+    /// Where its files go, as written (`$HOME` joined with the target).
+    pub fn target_root(&self) -> &Path {
+        &self.target_root
+    }
+
     pub fn placements(&self) -> impl Iterator<Item = Placement> + '_ {
         self.files.iter().map(|rel| Placement {
             package: self.name.clone(),
@@ -547,11 +552,19 @@ pub fn file_states(
         .collect()
 }
 
+/// A link to remove, and its text as it was observed: the adapter removes
+/// it only if it still reads so, never a link put there since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removal {
+    pub placement: Placement,
+    pub dest: PathBuf,
+}
+
 /// Which links to remove: only those that point to the package's own file,
 /// on a way `plan_link` would take.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnlinkPlan {
-    pub remove: Vec<Placement>,
+    pub remove: Vec<Removal>,
     /// Something else is there: left alone, and reported.
     pub left: Vec<(Placement, Observed)>,
     /// The way to the target is blocked, or it lands in or around the
@@ -559,10 +572,29 @@ pub struct UnlinkPlan {
     pub blocked: Vec<(Placement, ConflictKind)>,
 }
 
+/// Files of `package` the repository no longer holds, named by the links
+/// found below its target (issue #9): a *dangling* link at
+/// `<target>/<path>` whose `<path>` isn't among the package's files. Only
+/// names: [`plan_unlink`] still decides whether each link is the
+/// package's, and leaves it if not.
+pub fn deleted_files(package: &PackageFiles, found: &[(PathBuf, Observed)]) -> Vec<RelPath> {
+    let mut names: Vec<RelPath> = found
+        .iter()
+        .filter(|(_, o)| matches!(o, Observed::Link { resolved: None, .. }))
+        .filter_map(|(path, _)| {
+            let rel = path.strip_prefix(&package.target_root).ok()?.to_str()?;
+            RelPath::new(rel).ok()
+        })
+        .filter(|rel| !package.files.contains(rel))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Plan removing the links of `packages`' files. A file a pull deleted is
-/// seen only if the caller names it (where those names come from is the
-/// service's to decide, issue #9); its link then dangles, and still counts
-/// as the package's.
+/// seen only if the caller names it ([`deleted_files`]); its link then
+/// dangles, and still counts as the package's.
 pub fn plan_unlink(
     packages: &[PackageFiles],
     ctx: &PlanContext,
@@ -580,10 +612,16 @@ pub fn plan_unlink(
                 continue;
             }
         };
-        match observe(&placement.target) {
+        let observed = observe(&placement.target);
+        match &observed {
             Observed::Missing => {}
-            o if points_to(&o, &placement.source, &r.real_parent) => plan.remove.push(placement),
-            o => plan.left.push((placement, o)),
+            Observed::Link { dest, .. }
+                if points_to(&observed, &placement.source, &r.real_parent) =>
+            {
+                let dest = dest.clone();
+                plan.remove.push(Removal { placement, dest });
+            }
+            _ => plan.left.push((placement, observed)),
         }
     }
     plan

@@ -7,7 +7,7 @@ use std::fmt;
 
 use homr_kernel::{PackageName, ProfileName, RelPath};
 
-use super::Glob;
+use super::{Glob, Warning};
 
 /// Names never linked, in any package, and never named as a source or file.
 const ALWAYS_IGNORED: [&str; 3] = [".git", ".DS_Store", "homr.toml"];
@@ -149,6 +149,17 @@ impl PackageSpec {
     }
 }
 
+/// Why a name this machine selected is no package now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Absence {
+    /// Its folder has left the repository.
+    Missing,
+    /// Its folder is there, but the manifest's `ignore` leaves it out.
+    Ignored,
+    /// Its folder is there, as the source of this declared package.
+    Claimed(PackageName),
+}
+
 /// The manifest as a whole. An absent `homr.toml` is [`Manifest::default`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
@@ -210,6 +221,39 @@ impl Manifest {
     /// `[packages.nvim] source = "nvim/lua"` is the `nvim` package, and the
     /// `nvim/` directory as a whole is no package.
     pub fn packages(&self, top_dirs: &[String]) -> BTreeMap<PackageName, PackageSpec> {
+        let mut all = self.declared.clone();
+        for dir in self.unclaimed(top_dirs) {
+            if let Ok(name) = PackageName::new(dir) {
+                all.entry(name.clone())
+                    .or_insert_with(|| PackageSpec::implicit(&name));
+            }
+        }
+        all
+    }
+
+    /// The top-level directories [`Manifest::packages`] passes over without
+    /// the manifest asking it to: a name no package can have, or one a
+    /// declared package with another source has taken. Hidden and ignored
+    /// directories are left out on purpose, and aren't listed.
+    pub fn skipped_dirs(&self, top_dirs: &[String]) -> Vec<Warning> {
+        self.unclaimed(top_dirs)
+            .filter_map(|dir| match PackageName::new(dir) {
+                Err(e) => Some(Warning::InvalidName {
+                    dir: dir.to_owned(),
+                    reason: e.to_string(),
+                }),
+                Ok(name) if self.declared.contains_key(&name) => Some(Warning::Shadowed {
+                    dir: dir.to_owned(),
+                    by: name,
+                }),
+                Ok(_) => None,
+            })
+            .collect()
+    }
+
+    /// Top-level directories that aren't hidden, ignored, or a declared
+    /// package's source.
+    fn unclaimed<'a>(&self, top_dirs: &'a [String]) -> impl Iterator<Item = &'a str> {
         let claimed: BTreeSet<&str> = self
             .declared
             .values()
@@ -217,20 +261,35 @@ impl Manifest {
             .filter(|s| s.parent().is_none())
             .map(RelPath::as_str)
             .collect();
-        let mut all = self.declared.clone();
-        for dir in top_dirs {
-            if dir.starts_with('.')
-                || claimed.contains(dir.as_str())
-                || self.ignore.iter().any(|g| g.matches(dir))
-            {
-                continue;
-            }
-            if let Ok(name) = PackageName::new(dir) {
-                all.entry(name.clone())
-                    .or_insert_with(|| PackageSpec::implicit(&name));
-            }
+        top_dirs.iter().map(String::as_str).filter(move |dir| {
+            !dir.starts_with('.')
+                && !claimed.contains(dir)
+                && !self.ignore.iter().any(|g| g.matches(dir))
+        })
+    }
+
+    /// Why `name`, not among [`Manifest::packages`], isn't one: its folder
+    /// is gone, or the manifest ignores it, or a declared package takes it
+    /// as its source. (A name can't be hidden, and a declared package of
+    /// that name would be among the packages.)
+    pub fn absence(&self, name: &PackageName, top_dirs: &[String]) -> Absence {
+        let dir = name.as_str();
+        if !top_dirs.iter().any(|d| d == dir) {
+            return Absence::Missing;
         }
-        all
+        let claimer = self
+            .declared
+            .iter()
+            .find(|(_, spec)| spec.source.as_ref().is_some_and(|s| s.as_str() == dir));
+        match claimer {
+            Some((by, _)) => Absence::Claimed(by.clone()),
+            None => Absence::Ignored,
+        }
+    }
+
+    /// The packages the manifest declares, as written.
+    pub fn declared(&self) -> &BTreeMap<PackageName, PackageSpec> {
+        &self.declared
     }
 
     pub fn profiles(&self) -> &BTreeMap<ProfileName, BTreeSet<PackageName>> {
@@ -446,5 +505,37 @@ mod tests {
         assert!(spec.is_for(Os::Linux));
         assert!(!spec.is_for(Os::MacOs));
         assert!(!spec.is_for(Os::Other));
+    }
+
+    #[test]
+    fn directories_passed_over_are_reported() {
+        let mut declared = BTreeMap::new();
+        declared.insert(
+            name("nvim"),
+            PackageSpec {
+                source: Some(RelPath::new("nvim/lua").unwrap()),
+                ..PackageSpec::implicit(&name("nvim"))
+            },
+        );
+        declared.insert(
+            name("term"),
+            PackageSpec {
+                source: Some(RelPath::new("kitty").unwrap()),
+                ..PackageSpec::implicit(&name("term"))
+            },
+        );
+        let m =
+            Manifest::new(vec![Glob::new("*.bak").unwrap()], declared, BTreeMap::new()).unwrap();
+        let dirs: Vec<String> = ["nvim", "kitty", "bad name", ".github", "old.bak", "zsh"]
+            .map(String::from)
+            .into();
+        let warnings = m.skipped_dirs(&dirs);
+        assert!(
+            matches!(&warnings[..], [
+                Warning::Shadowed { dir: a, by },
+                Warning::InvalidName { dir: b, .. },
+            ] if a == "nvim" && by.as_str() == "nvim" && b == "bad name"),
+            "{warnings:?}"
+        );
     }
 }
