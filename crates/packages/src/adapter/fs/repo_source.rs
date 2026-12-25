@@ -1,5 +1,6 @@
 //! [`PackageSource`] on the repository's folder.
 
+use std::collections::HashMap;
 use std::fs::{self, FileType};
 use std::path::{Path, PathBuf};
 
@@ -47,19 +48,26 @@ enum Found {
 }
 
 /// Entries read so far, against a limit: the walk's listings and the
-/// lookups of names alike.
+/// lookups of names alike. A folder looked in is read once, and its names
+/// kept for the next lookup there (`None`: the folder isn't there).
 #[derive(Debug)]
 struct Budget {
     read: usize,
     limit: usize,
+    names: HashMap<PathBuf, Option<HashMap<String, FileType>>>,
 }
 
 impl Budget {
-    fn unlimited() -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             read: 0,
-            limit: usize::MAX,
+            limit,
+            names: HashMap::new(),
         }
+    }
+
+    fn unlimited() -> Self {
+        Self::new(usize::MAX)
     }
 
     /// One more entry read; false once past the limit.
@@ -111,26 +119,49 @@ fn find_exact(base: &Path, rel: &RelPath, budget: &mut Budget) -> Result<Found, 
 }
 
 /// The type of the entry named exactly `name` in `dir`, without following
-/// it; missing if there is none (or `dir` isn't there).
+/// it; missing if there is none (or `dir` isn't there). `dir` is read the
+/// first time only.
 fn entry_type(dir: &Path, name: &str, budget: &mut Budget) -> Result<Seen, PackagesError> {
+    if !budget.names.contains_key(dir) {
+        let Some(names) = read_names(dir, budget)? else {
+            return Ok(Seen::Stopped);
+        };
+        budget.names.insert(dir.to_path_buf(), names);
+    }
+    Ok(
+        match budget.names[dir].as_ref().and_then(|names| names.get(name)) {
+            Some(kind) => Seen::Is(*kind),
+            None => Seen::Missing,
+        },
+    )
+}
+
+/// Every name in `dir` with its type (a name that isn't UTF-8 can't be
+/// looked up, so it is left out); `Some(None)` if `dir` isn't there, and
+/// `None` if the budget ran out.
+fn read_names(
+    dir: &Path,
+    budget: &mut Budget,
+) -> Result<Option<Option<HashMap<String, FileType>>>, PackagesError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Seen::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(None)),
         Err(e) => return Err(PackagesError::io("listing", dir, e)),
     };
+    let mut names = HashMap::new();
     for entry in entries {
         if !budget.take() {
-            return Ok(Seen::Stopped);
+            return Ok(None);
         }
         let entry = entry.map_err(|e| PackagesError::io("listing", dir, e))?;
-        if entry.file_name().to_str() == Some(name) {
+        if let Some(name) = entry.file_name().to_str() {
             let kind = entry
                 .file_type()
                 .map_err(|e| PackagesError::io("reading", &entry.path(), e))?;
-            return Ok(Seen::Is(kind));
+            names.insert(name.to_owned(), kind);
         }
     }
-    Ok(Seen::Missing)
+    Ok(Some(Some(names)))
 }
 
 /// How a skipped folder is shown: its path below the source, or `.` for
@@ -164,10 +195,12 @@ impl Walk<'_> {
         let Ok(leftover) = leftover else {
             return Ok(());
         };
+        // Adoption only ever moves a regular file: anything else, a link on
+        // the way included, is no leftover.
         match find_exact(source, &leftover, &mut self.budget)? {
-            Found::Missing | Found::Dir(_) => {}
+            Found::File => self.skip(leftover.as_str().to_owned(), SkipReason::HalfAdopted),
             Found::Stopped => self.stop(leftover.as_str().to_owned()),
-            _ => self.skip(leftover.as_str().to_owned(), SkipReason::HalfAdopted),
+            _ => {}
         }
         Ok(())
     }
@@ -292,10 +325,7 @@ impl PackageSource for RepoSource {
         let mut walk = Walk {
             spec,
             listing: Listing::default(),
-            budget: Budget {
-                read: 0,
-                limit: self.limit,
-            },
+            budget: Budget::new(self.limit),
             stopped: false,
         };
         let source = match &spec.source {

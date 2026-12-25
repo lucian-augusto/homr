@@ -319,20 +319,16 @@ fn looking_up_names_counts_against_the_limit() {
         files: Some((0..10).map(|i| rel(&format!("gone{i}"))).collect()),
         ..with_source("x")
     };
-    let listing = repo.source().with_limit(50).files(&missing).unwrap();
-    let reasons: Vec<_> = listing.skipped.iter().map(|s| s.reason).collect();
-    let too_many = reasons
-        .iter()
-        .filter(|r| **r == SkipReason::TooMany)
-        .count();
-    assert_eq!(too_many, 1, "said once, then no more looking: {listing:?}");
-    assert!(
-        reasons
-            .iter()
-            .filter(|r| **r == SkipReason::NotFound)
-            .count()
-            < 3,
-        "it stopped looking: {listing:?}"
+    // A folder is read once per package (round 4), so the limit has to be
+    // smaller than the folder: the first lookup runs out.
+    let listing = repo.source().with_limit(20).files(&missing).unwrap();
+    assert_eq!(
+        listing.skipped,
+        [Skipped {
+            path: "gone0".into(),
+            reason: SkipReason::TooMany,
+        }],
+        "said once, then no more looking"
     );
     // Without names, the limit is hit in the source itself: shown as `.`.
     let listing = repo
@@ -375,5 +371,60 @@ fn a_file_left_by_an_adoption_is_shown_for_named_files() {
             ("sub/..gone.homr-adopt", SkipReason::HalfAdopted),
             ("sub/.gone", SkipReason::NotFound),
         ]
+    );
+}
+
+/// Review of #12 round 4, finding 1: only a regular file is a leftover; a
+/// link on the way to one is reported once, as the link it is.
+#[test]
+fn a_linked_folder_is_no_leftover() {
+    let repo = Repo::new(&["elsewhere/x", "elsewhere/.x.homr-adopt"]);
+    fs::create_dir(repo.path("pkg")).unwrap();
+    symlink(repo.path("elsewhere"), repo.path("pkg/sub")).unwrap();
+    symlink("/nowhere", repo.path("pkg/..y.homr-adopt")).unwrap();
+    let spec = PackageSpec {
+        files: Some(vec![rel("sub/x"), rel(".y")]),
+        ..with_source("pkg")
+    };
+    let listing = repo.source().files(&spec).unwrap();
+    let mut skipped: Vec<_> = listing
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason))
+        .collect();
+    skipped.sort_by_key(|(path, _)| *path);
+    assert_eq!(
+        skipped,
+        [
+            (".y", SkipReason::NotFound),
+            ("sub/x", SkipReason::SymlinkInRepo)
+        ]
+    );
+}
+
+/// Review of #12 round 4 (optional): a long `files` list in an ordinary
+/// folder reads that folder once, not once per name and leftover.
+#[test]
+fn each_folder_is_read_once_per_package() {
+    let repo = Repo::new(&[]);
+    fs::create_dir(repo.path("x")).unwrap();
+    for i in 0..400 {
+        fs::write(repo.path(&format!("x/f{i:03}")), "").unwrap();
+    }
+    let spec = PackageSpec {
+        files: Some((0..200).map(|i| rel(&format!("f{i:03}"))).collect()),
+        ..with_source("x")
+    };
+    // The top folder (one entry) and `x` (400): 401 reads in all.
+    let listing = repo.source().with_limit(401).files(&spec).unwrap();
+    assert_eq!(listing.files.len(), 200, "{:?}", listing.skipped);
+    assert!(listing.skipped.is_empty(), "{:?}", listing.skipped);
+    let listing = repo.source().with_limit(400).files(&spec).unwrap();
+    assert!(
+        listing
+            .skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::TooMany),
+        "the limit is still exact"
     );
 }
