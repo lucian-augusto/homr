@@ -9,7 +9,7 @@ use homr_kernel::{PackageName, ProfileName, RelPath};
 
 use super::*;
 use crate::domain::{
-    Entry, FileState, Listing, Observed, Placement, ReadyPlan, Scan, SkipReason, Skipped, Target,
+    Entry, FileState, Listing, Observed, ReadyPlan, Removal, Scan, SkipReason, Skipped, Target,
 };
 
 const HOME: &str = "/home/u";
@@ -100,6 +100,9 @@ struct FakeFs {
     done: Mutex<Vec<String>>,
     /// Make `apply` fail after its first change.
     fail_apply: bool,
+    /// Put this there just before `remove` runs: another program, between
+    /// the plan and its removal.
+    before_remove: Option<(PathBuf, Observed)>,
     scan_complete: bool,
 }
 
@@ -109,6 +112,7 @@ impl FakeFs {
             world: Mutex::new(world.iter().map(|(p, o)| (p.into(), o.clone())).collect()),
             done: Mutex::new(Vec::new()),
             fail_apply: false,
+            before_remove: None,
             scan_complete: true,
         }
     }
@@ -190,13 +194,33 @@ impl TargetFs for FakeFs {
         Ok(())
     }
 
-    fn remove(&self, links: &[Placement]) -> Result<(), PackagesError> {
-        for p in links {
-            self.world.lock().unwrap().remove(&p.target);
+    /// As the contract says: only a link that still reads as planned.
+    fn remove(&self, links: &[Removal]) -> Result<(), PackagesError> {
+        if let Some((path, observed)) = &self.before_remove {
+            self.world
+                .lock()
+                .unwrap()
+                .insert(path.clone(), observed.clone());
+        }
+        for (done, removal) in links.iter().enumerate() {
+            let target = &removal.placement.target;
+            let mut world = self.world.lock().unwrap();
+            match world.get(target) {
+                Some(Observed::Link { dest, .. }) if *dest == removal.dest => {
+                    world.remove(target);
+                }
+                _ => {
+                    return Err(PackagesError::PartlyApplied {
+                        done,
+                        total: links.len(),
+                        cause: Box::new(PackagesError::changed(target)),
+                    });
+                }
+            }
             self.done
                 .lock()
                 .unwrap()
-                .push(format!("remove {}", p.target.display()));
+                .push(format!("remove {}", target.display()));
         }
         Ok(())
     }
@@ -605,7 +629,12 @@ fn unlinking_finds_the_links_of_files_deleted_from_the_repository() {
         FakeStore::with(&["kitty"]),
     );
     let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
-    let removed: Vec<&str> = report.plan.remove.iter().map(|p| p.rel.as_str()).collect();
+    let removed: Vec<&str> = report
+        .plan
+        .remove
+        .iter()
+        .map(|r| r.placement.rel.as_str())
+        .collect();
     assert_eq!(removed, ["kitty.conf", "old.conf"]);
     // Neither of the others is the package's, nor reported as in its way.
     assert!(report.plan.left.is_empty(), "{:?}", report.plan.left);
@@ -768,4 +797,152 @@ fn unlinking_leaves_a_live_link_to_a_file_the_package_does_not_list() {
     let report = w.service.unlink(&unlink_request(&["tools"])).unwrap();
     assert_eq!(w.fs.done(), ["remove /home/u/bin/a"]);
     assert!(report.plan.left.is_empty());
+}
+
+// --- Review of #11 ----------------------------------------------------------
+
+/// Finding 1: a `files` entry that isn't in the repository is in the
+/// report, applied or not: "it worked" isn't all that happened.
+#[test]
+fn what_a_plan_leaves_out_is_reported() {
+    let m = manifest(
+        vec![(
+            "zsh",
+            declared("zsh", Some("zsh"), Some(vec![".zshrc", ".zshenvv"]), "~"),
+        )],
+        vec![],
+    );
+    let w = world(
+        m,
+        &["zsh/.zshrc", "zsh/.zshenv"],
+        FakeFs::new(&[]),
+        FakeStore::default(),
+    );
+    let report = w.service.link(&link_request(&["zsh"])).unwrap();
+    assert_eq!(report.outcome, Outcome::Applied);
+    let skipped: Vec<(&str, &str, SkipReason)> = report
+        .skipped
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.path.as_str(), s.reason))
+        .collect();
+    assert_eq!(skipped, [("zsh", ".zshenvv", SkipReason::NotFound)]);
+
+    let applied = w.service.apply(&apply_request(None)).unwrap().skipped.len();
+    assert_eq!(applied, 1);
+    let unlinked = w.service.unlink(&unlink_request(&["zsh"])).unwrap();
+    assert_eq!(unlinked.skipped.len(), 1);
+}
+
+/// Finding 2: `kitty/` left the repository, and its link dangles. It can
+/// still be unlinked, from where an undeclared package goes, and dropped.
+#[test]
+fn a_selected_package_that_left_the_repository_can_be_unlinked() {
+    let w = world(
+        Manifest::default(),
+        &["zsh/.zshrc"],
+        FakeFs::new(&[(KITTY_CONF, dangling(KITTY_SRC))]),
+        FakeStore::with(&["kitty", "zsh"]),
+    );
+    let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
+    assert_eq!(report.outcome, Outcome::Applied);
+    assert_eq!(w.fs.done(), [format!("remove {KITTY_CONF}")]);
+    assert_eq!(names(&w.store.get().active), ["zsh"]);
+    assert_eq!(
+        report.warnings,
+        [Warning::GoneUnlinked {
+            package: name("kitty"),
+            dir: "/home/u/.config/kitty".into()
+        }]
+    );
+    // A name neither in the repository nor selected is still unknown.
+    assert!(matches!(
+        w.service.unlink(&unlink_request(&["vim"])),
+        Err(PackagesError::UnknownPackage(_))
+    ));
+}
+
+/// Finding 3: a package named twice is unlinked once.
+#[test]
+fn a_package_named_twice_is_unlinked_once() {
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
+        FakeStore::with(&["kitty"]),
+    );
+    let report = w
+        .service
+        .unlink(&unlink_request(&["kitty", "kitty"]))
+        .unwrap();
+    assert_eq!(report.plan.remove.len(), 1);
+    assert_eq!(w.fs.done(), [format!("remove {KITTY_CONF}")]);
+    assert!(w.store.get().active.is_empty());
+}
+
+/// Finding 4: between the plan and the removal, another program pointed
+/// the link elsewhere. It is kept, and the package stays selected.
+#[test]
+fn a_link_changed_since_the_plan_is_kept() {
+    let mut fs = FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]);
+    fs.before_remove = Some((KITTY_CONF.into(), link_to("/home/u/other/kitty.conf")));
+    let w = world(
+        Manifest::default(),
+        &["kitty/kitty.conf"],
+        fs,
+        FakeStore::with(&["kitty"]),
+    );
+    let err = w.service.unlink(&unlink_request(&["kitty"])).unwrap_err();
+    assert!(
+        matches!(&err, PackagesError::PartlyApplied { done: 0, cause, .. }
+            if matches!(**cause, PackagesError::Changed { .. })),
+        "{err:?}"
+    );
+    assert_eq!(
+        w.fs.observe(Path::new(KITTY_CONF)),
+        link_to("/home/u/other/kitty.conf")
+    );
+    assert_eq!(names(&w.store.get().active), ["kitty"]);
+}
+
+/// Optional B: each directory is listed once while checking names, however
+/// many `files` entries sit in it.
+#[test]
+fn names_are_checked_with_one_listing_per_directory() {
+    struct Counting(FakeSource, Mutex<usize>);
+    impl PackageSource for Counting {
+        fn manifest(&self) -> Result<Manifest, PackagesError> {
+            self.0.manifest()
+        }
+        fn entries(&self, dir: Option<&RelPath>) -> Result<Vec<Entry>, PackagesError> {
+            *self.1.lock().unwrap() += 1;
+            self.0.entries(dir)
+        }
+        fn files(&self, spec: &PackageSpec) -> Result<Listing, PackagesError> {
+            self.0.files(spec)
+        }
+    }
+    let files: Vec<String> = (0..50).map(|i| format!("bin/tool{i}")).collect();
+    let m = manifest(
+        vec![(
+            "bin",
+            declared(
+                "bin",
+                Some("bin"),
+                Some(files.iter().map(|f| &f[4..]).collect()),
+                "~/bin",
+            ),
+        )],
+        vec![],
+    );
+    let source = Arc::new(Counting(FakeSource { manifest: m, files }, Mutex::new(0)));
+    let service = PackagesService::new(
+        source.clone(),
+        Arc::new(FakeFs::new(&[])),
+        Arc::new(FakeStore::default()),
+        Os::Linux,
+    );
+    service.overview(&[]).unwrap();
+    // The root for the top-level directories, then the root and `bin` once
+    // each for the check.
+    assert_eq!(*source.1.lock().unwrap(), 3);
 }

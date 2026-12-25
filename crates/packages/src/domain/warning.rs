@@ -15,6 +15,9 @@ pub enum Warning {
     OtherOs { package: PackageName, only: String },
     /// A package this machine had selected, no longer in the repository.
     Gone(PackageName),
+    /// A package that left the repository was unlinked: its links were
+    /// looked for only where an undeclared package goes, `dir`.
+    GoneUnlinked { package: PackageName, dir: String },
     /// The scan for links to deleted files stopped at its limits: links
     /// further down weren't looked at.
     ScanIncomplete { dir: String },
@@ -24,7 +27,11 @@ impl Warning {
     pub fn describe(&self) -> String {
         match self {
             Self::InvalidName { dir, reason } => {
-                format!("{}/ is not a package: {reason}", text::plain(dir))
+                format!(
+                    "{}/ is not a package: {}",
+                    text::plain(dir),
+                    text::plain(reason)
+                )
             }
             Self::Shadowed { dir, by } => format!(
                 "{}/ is not a package: the declared package {by} has its name and another source",
@@ -33,9 +40,16 @@ impl Warning {
             Self::OtherOs { package, only } => {
                 format!("{package} left out: it is only for {only}")
             }
-            Self::Gone(package) => {
-                format!("{package} was selected here, but the repository no longer has it")
-            }
+            Self::Gone(package) => format!(
+                "{package} was selected here, but the repository no longer has it: \
+                 unlink it to remove its links and drop it"
+            ),
+            Self::GoneUnlinked { package, dir } => format!(
+                "{package} is no longer in the repository: its links were looked for in {}, \
+                 where an undeclared package goes; if homr.toml gave it another target, \
+                 links there remain",
+                text::plain(dir)
+            ),
             Self::ScanIncomplete { dir } => format!(
                 "couldn't look everywhere below {} for links to deleted files: \
                  the walk hit its limit",

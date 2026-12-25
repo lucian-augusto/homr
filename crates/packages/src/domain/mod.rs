@@ -18,8 +18,8 @@ pub use glob::Glob;
 pub use manifest::{Manifest, ManifestError, Os, PackageSpec, Target};
 pub use plan::{
     Conflict, ConflictKind, ConflictPolicy, LinkPlan, Observed, PackageFiles, Placement,
-    PlanContext, ReadyPlan, Step, UnlinkPlan, deleted_files, file_states, plan_link, plan_unlink,
-    show,
+    PlanContext, ReadyPlan, Removal, Step, UnlinkPlan, deleted_files, file_states, plan_link,
+    plan_unlink, show,
 };
 pub use report::{
     ApplyRequest, LinkReport, LinkRequest, Outcome, Overview, UnlinkReport, UnlinkRequest,

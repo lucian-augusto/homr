@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::domain::{Observed, PackagesError, Placement, PlanContext, ReadyPlan, Scan};
+use crate::domain::{Observed, PackagesError, PlanContext, ReadyPlan, Removal, Scan};
 
 /// The file system where links go: looking, and changing what a plan says.
 pub trait TargetFs: Send + Sync {
@@ -22,8 +22,11 @@ pub trait TargetFs: Send + Sync {
     /// saying how far it got ([`PackagesError::PartlyApplied`]).
     fn apply(&self, plan: &ReadyPlan) -> Result<(), PackagesError>;
 
-    /// Remove these links. Each is removed only if it still is a link;
-    /// directories left empty are removed too, up to the package's target,
-    /// never `$HOME`. Stops at the first failure, like [`TargetFs::apply`].
-    fn remove(&self, links: &[Placement]) -> Result<(), PackagesError>;
+    /// Remove these links. Each is removed only if it still is a link whose
+    /// text is [`Removal::dest`], as planned; anything else there (a link
+    /// put back pointing elsewhere, a file) fails with
+    /// [`PackagesError::Changed`] and is kept. Directories left empty are
+    /// removed too, up to the package's target, never `$HOME`. Stops at the
+    /// first failure, like [`TargetFs::apply`].
+    fn remove(&self, links: &[Removal]) -> Result<(), PackagesError>;
 }
