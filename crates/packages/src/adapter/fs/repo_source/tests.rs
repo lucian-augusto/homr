@@ -348,3 +348,32 @@ fn looking_up_names_counts_against_the_limit() {
         "{listing:?}"
     );
 }
+
+/// Review of #12 round 3, finding 1: a package naming its files sees the
+/// leftover beside a named file too, the file there or not.
+#[test]
+fn a_file_left_by_an_adoption_is_shown_for_named_files() {
+    let repo = Repo::new(&[".zshrc", "..zshrc.homr-adopt", "sub/..gone.homr-adopt"]);
+    let spec = PackageSpec {
+        // `source = "."`: the repository's top folder.
+        source: None,
+        files: Some(vec![rel(".zshrc"), rel("sub/.gone")]),
+        ..PackageSpec::implicit(&name("x"))
+    };
+    let listing = repo.source().files(&spec).unwrap();
+    assert_eq!(files(&listing), [".zshrc"]);
+    let mut skipped: Vec<_> = listing
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason))
+        .collect();
+    skipped.sort_by_key(|(path, _)| *path);
+    assert_eq!(
+        skipped,
+        [
+            ("..zshrc.homr-adopt", SkipReason::HalfAdopted),
+            ("sub/..gone.homr-adopt", SkipReason::HalfAdopted),
+            ("sub/.gone", SkipReason::NotFound),
+        ]
+    );
+}

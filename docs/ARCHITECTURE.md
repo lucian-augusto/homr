@@ -241,7 +241,8 @@ Rules (as in revu):
     removed. If adopting fails halfway, the file goes back where it was, and a partial copy homr
     made is deleted (never a file it didn't make). A leftover `.<name>.homr-adopt` (homr stopped
     between the two renames) is never taken for a package's file, but it is listed as skipped,
-    since it may be the user's only copy, and an adoption it blocks names it. Adoption
+    since it may be the user's only copy (beside a file named in `files` too, the file there or
+    not), and an adoption it blocks names it. Adoption
     replaces the package's copy: commit first, as uncommitted changes there are lost.
   - Neither touches what homr may not look at (permission denied): that is a conflict no flag
     resolves, as a parent it is a blocked way, and never taken for nothing.
@@ -250,8 +251,8 @@ Rules (as in revu):
   `renameatx_np(RENAME_EXCL)` on macOS), so what appeared since the plan is never overwritten, and
   what is there to move aside must still be what the plan saw. A disk without that rename stops with
   an error. Two targets that differ only in case are a conflict of the plan itself (`CaseOnly`), so
-  a dry run shows it and an already-linked one counts, as does a target inside a place that
-  differs from another's only in case (`App/a` against `app/a/b`): on a case-insensitive disk they are one file.
+  a dry run shows it and an already-linked one counts, and a target inside another's file spelled
+  in another case (`app/a/b` against `App/a`) is one too (`CaseNested`): on a case-insensitive disk they are one file.
   It is refused on Linux too, where `Makefile` and `makefile` could both exist; there is no flag
   around it. A failure stops applying and says how many steps were made.
 - **The state store is checked first.** Before anything in `$HOME` changes, the state folder is
