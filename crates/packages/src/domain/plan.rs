@@ -1,9 +1,14 @@
 //! Planning links: a pure function of what the adapter observed at each
 //! path. A plan with conflicts can't be applied: only [`LinkPlan::ready`]
 //! gives a [`ReadyPlan`], and only a `ReadyPlan` will reach the file system.
+//!
+//! Every check against the repository is made on *real* paths: the walk to a
+//! target follows the user's own directory links and keeps track of where it
+//! really is, so a link above the repository can't hide that a target is in
+//! it, or holds it.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use homr_kernel::{PackageName, RelPath, text};
 
@@ -22,8 +27,13 @@ pub enum Observed {
     File,
     Dir,
     Link {
-        /// Where it points, as written in the link.
+        /// Where it points, as written in the link (maybe relative).
         dest: PathBuf,
+        /// Every place the link leads through, in order: each hop's
+        /// destination made absolute against the real directory of the link
+        /// it came from. A chain through the repository shows here even when
+        /// it ends outside it.
+        hops: Vec<PathBuf>,
         /// Where it leads in the end (canonical), if it leads anywhere.
         resolved: Option<PathBuf>,
         /// Whether that is a directory.
@@ -58,11 +68,11 @@ pub enum ConflictPolicy {
     Adopt,
 }
 
-/// The paths the planner works between.
+/// The paths the planner works between. Both must be canonical (the file
+/// system adapter resolves them): the planner compares real paths with them.
 #[derive(Debug, Clone)]
 pub struct PlanContext {
     pub home: PathBuf,
-    /// The repository's canonical path.
     pub repo: PathBuf,
 }
 
@@ -167,16 +177,22 @@ pub enum ConflictKind {
     Occupied(Observed),
     /// A directory on the way is not one homr may create or write into.
     BlockedParent { parent: PathBuf, observed: Observed },
-    /// `--adopt` takes files only.
+    /// `--adopt` takes files only (`--backup` would do).
     CannotAdopt(Observed),
-    /// Two packages place a file at the same target.
+    /// Another file is placed at the same real path.
     SameTarget { other: PackageName },
+    /// Another file is placed at a directory on this one's way
+    /// (`~/.config/foo` against `~/.config/foo/bar`): both can't be placed.
+    NestedTarget { other: PackageName, at: PathBuf },
     /// The target isn't below `$HOME`. Can't happen for a target built from
     /// a manifest `Target`; refused rather than assumed.
     OutsideHome,
-    /// The target is inside the repository (`target = "~/dotfiles/x"`, with
-    /// the repository at `~/dotfiles`): linking there writes into it.
+    /// The target is, really, inside the repository: linking there writes
+    /// into it.
     InsideRepo,
+    /// The target is, really, a directory that holds the repository: moving
+    /// it aside would move the repository.
+    ContainsRepo,
 }
 
 impl ConflictKind {
@@ -193,14 +209,20 @@ impl ConflictKind {
                 format!("{} is there, and only files can be adopted", o.describe())
             }
             Self::SameTarget { other } => format!("package {other} links a file here too"),
+            Self::NestedTarget { other, at } => format!(
+                "package {other} places a file at {}, on this one's way",
+                show(at)
+            ),
             Self::OutsideHome => "it is outside your home directory".into(),
             Self::InsideRepo => "it is inside the dotfiles repository".into(),
+            Self::ContainsRepo => "it holds the dotfiles repository".into(),
         }
     }
 
-    /// Whether `--backup` or `--adopt` could resolve it.
+    /// Whether `--backup` or `--adopt` could resolve it: `Occupied` by one
+    /// or both, `CannotAdopt` by `--backup`.
     pub fn resolvable(&self) -> bool {
-        matches!(self, Self::Occupied(_))
+        matches!(self, Self::Occupied(_) | Self::CannotAdopt(_))
     }
 }
 
@@ -241,6 +263,16 @@ impl ReadyPlan {
     }
 }
 
+/// Where a target really is, once the user's directory links on its way
+/// are followed.
+#[derive(Debug, Clone)]
+struct Route {
+    /// The real directory the target's link goes into.
+    real_parent: PathBuf,
+    /// The real path of the target itself.
+    real_target: PathBuf,
+}
+
 /// Plan the links for `packages`, given what `observe` reports at a path.
 /// Every file is planned, and every conflict listed, so one run shows all
 /// that stands in the way.
@@ -251,24 +283,58 @@ pub fn plan_link(
     observe: impl Fn(&Path) -> Observed,
 ) -> LinkPlan {
     let mut plan = LinkPlan::default();
-    let mut claimed: HashMap<PathBuf, PackageName> = HashMap::new();
-    for placement in packages.iter().flat_map(PackageFiles::placements) {
-        if let Some(other) = claimed.get(&placement.target) {
-            let other = other.clone();
-            plan.conflicts.push(Conflict {
-                placement,
-                kind: ConflictKind::SameTarget { other },
-            });
-            continue;
-        }
-        claimed.insert(placement.target.clone(), placement.package.clone());
 
-        if let Some(kind) = blocked_parent(&placement, ctx, &observe) {
+    // 1. Where each target really is; a blocked way is a conflict.
+    let mut routed = Vec::new();
+    for placement in packages.iter().flat_map(PackageFiles::placements) {
+        match route(&placement.target, ctx, &observe) {
+            Ok(r) => routed.push((placement, r)),
+            Err(kind) => plan.conflicts.push(Conflict { placement, kind }),
+        }
+    }
+
+    // 2. Targets against each other, by real path: one file per place, and
+    //    no file where another needs a directory, whatever the order. The
+    //    one inside is the one in conflict.
+    let mut owner: HashMap<&Path, &PackageName> = HashMap::new();
+    let mut clashes: HashMap<usize, ConflictKind> = HashMap::new();
+    for (i, (placement, r)) in routed.iter().enumerate() {
+        match owner.get(r.real_target.as_path()) {
+            Some(other) => {
+                clashes.insert(
+                    i,
+                    ConflictKind::SameTarget {
+                        other: (*other).clone(),
+                    },
+                );
+            }
+            None => {
+                owner.insert(&r.real_target, &placement.package);
+            }
+        }
+    }
+    for (i, (_, r)) in routed.iter().enumerate() {
+        let ancestor = r
+            .real_target
+            .ancestors()
+            .skip(1)
+            .find_map(|a| owner.get(a).map(|other| (a, *other)));
+        if let Some((at, other)) = ancestor {
+            clashes.entry(i).or_insert(ConflictKind::NestedTarget {
+                other: other.clone(),
+                at: at.to_path_buf(),
+            });
+        }
+    }
+
+    // 3. What is at each target.
+    for (i, (placement, r)) in routed.into_iter().enumerate() {
+        if let Some(kind) = clashes.remove(&i) {
             plan.conflicts.push(Conflict { placement, kind });
             continue;
         }
         let observed = observe(&placement.target);
-        if points_to(&observed, &placement.source) {
+        if points_to(&observed, &placement.source, &r.real_parent) {
             plan.steps.push(Step::AlreadyLinked(placement));
             continue;
         }
@@ -293,70 +359,157 @@ pub fn plan_link(
     plan
 }
 
-/// The first directory between `$HOME` and the target that homr may not
-/// create or write into.
+/// Walk from `$HOME` to `target`, keeping track of where the walk really is.
 ///
 /// A parent that is a link to a directory is followed, as the user's own
 /// layout (a `~/.config` kept on another disk): homr itself only ever links
-/// files, so a repository can't plant one. Unless it leads into the
-/// repository: then homr would write into the repository itself (a folded
-/// stow link). A link to a file, a dangling link, a file or a special file
-/// is a blocked parent.
-fn blocked_parent(
-    placement: &Placement,
+/// files. Unless any hop of it enters the repository: a repository can turn
+/// a linked file of its own into a link to a directory, and must not choose
+/// where homr writes that way. A link to a file, a dangling link, a file or
+/// a special file is a blocked parent.
+///
+/// The real target may not be inside the repository, nor hold it.
+fn route(
+    target: &Path,
     ctx: &PlanContext,
     observe: &impl Fn(&Path) -> Observed,
-) -> Option<ConflictKind> {
-    let Ok(below_home) = placement.target.strip_prefix(&ctx.home) else {
-        return Some(ConflictKind::OutsideHome);
-    };
-    if placement.target.starts_with(&ctx.repo) {
-        return Some(ConflictKind::InsideRepo);
-    }
-    let parts: Vec<_> = below_home.components().collect();
-    let mut dir = ctx.home.clone();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        dir.push(part);
-        match observe(&dir) {
-            // Nothing there: homr creates it, and everything below it.
-            Observed::Missing => return None,
-            Observed::Dir => {}
-            Observed::Link {
-                resolved: Some(ref resolved),
-                resolved_is_dir: true,
-                ..
-            } if !resolved.starts_with(&ctx.repo) => {}
-            observed => {
-                return Some(ConflictKind::BlockedParent {
-                    parent: dir,
-                    observed,
-                });
-            }
+) -> Result<Route, ConflictKind> {
+    let below_home = target
+        .strip_prefix(&ctx.home)
+        .map_err(|_| ConflictKind::OutsideHome)?;
+    let mut parts = Vec::new();
+    for c in below_home.components() {
+        match c {
+            Component::Normal(part) => parts.push(part),
+            _ => return Err(ConflictKind::OutsideHome),
         }
     }
-    None
+    let Some((last, parents)) = parts.split_last() else {
+        return Err(ConflictKind::OutsideHome);
+    };
+
+    let mut logical = ctx.home.clone();
+    let mut real = ctx.home.clone();
+    let mut missing = false;
+    for part in parents {
+        logical.push(part);
+        if missing {
+            real.push(part);
+            continue;
+        }
+        match observe(&logical) {
+            // Nothing there: homr creates it, and everything below it.
+            Observed::Missing => {
+                missing = true;
+                real.push(part);
+            }
+            Observed::Dir => real.push(part),
+            observed => match followed(&observed, &real, &ctx.repo) {
+                Some(resolved) => real = resolved,
+                None => {
+                    return Err(ConflictKind::BlockedParent {
+                        parent: logical,
+                        observed,
+                    });
+                }
+            },
+        }
+        if real.starts_with(&ctx.repo) {
+            return Err(ConflictKind::InsideRepo);
+        }
+    }
+
+    let real_target = real.join(last);
+    if real_target.starts_with(&ctx.repo) {
+        return Err(ConflictKind::InsideRepo);
+    }
+    if ctx.repo.starts_with(&real_target) {
+        return Err(ConflictKind::ContainsRepo);
+    }
+    Ok(Route {
+        real_parent: real,
+        real_target,
+    })
 }
 
-/// Whether `observed` is a link to `source`: written so, or leading there
-/// (a relative link left by stow, or `ln -s` by hand, counts).
-fn points_to(observed: &Observed, source: &Path) -> bool {
+/// Where a parent that is a link, sitting in the real directory `dir`, leads,
+/// if homr may follow it: to a directory, and no hop of it in `repo` (the
+/// hops the adapter reported, the link's own text made absolute, and where
+/// it ends). `None` for anything else.
+fn followed(observed: &Observed, dir: &Path, repo: &Path) -> Option<PathBuf> {
+    let Observed::Link {
+        dest,
+        hops,
+        resolved: Some(resolved),
+        resolved_is_dir: true,
+    } = observed
+    else {
+        return None;
+    };
+    let touches_repo = hops
+        .iter()
+        .chain([resolved, &absolute(dest, dir)])
+        .any(|p| p.starts_with(repo));
+    (!touches_repo).then(|| resolved.clone())
+}
+
+/// `dest` made absolute against `dir`, `.` and `..` folded by their text.
+/// Used where nothing can be resolved (a dangling link) or as a second
+/// opinion beside the adapter's hops.
+fn absolute(dest: &Path, dir: &Path) -> PathBuf {
+    let mut out = if dest.is_absolute() {
+        PathBuf::new()
+    } else {
+        dir.to_path_buf()
+    };
+    for c in dest.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Whether `observed`, sitting in the real directory `dir`, is a link to
+/// `source`: written so, leading there, or, dangling, written relative to
+/// it (a relative link left by stow, or `ln -s` by hand, counts).
+fn points_to(observed: &Observed, source: &Path, dir: &Path) -> bool {
     match observed {
         Observed::Link { dest, resolved, .. } => {
-            dest == source || resolved.as_deref() == Some(source)
+            dest == source || resolved.as_deref() == Some(source) || absolute(dest, dir) == source
         }
         _ => false,
     }
 }
 
-/// A file's state at its target.
-pub fn file_state(placement: &Placement, observed: Observed) -> FileState {
-    if points_to(&observed, &placement.source) {
-        FileState::Linked
-    } else if observed == Observed::Missing {
-        FileState::Missing
-    } else {
-        FileState::Occupied(observed)
-    }
+/// Each file's state, as `plan_link` would see it on its own: a target whose
+/// way is blocked, or that lands in or around the repository, is `Blocked`,
+/// so "not linked" means "nothing in the way". (Clashes between packages
+/// show only in a plan, which sees them all at once.)
+pub fn file_states(
+    packages: &[PackageFiles],
+    ctx: &PlanContext,
+    observe: impl Fn(&Path) -> Observed,
+) -> Vec<(Placement, FileState)> {
+    packages
+        .iter()
+        .flat_map(PackageFiles::placements)
+        .map(|placement| {
+            let state = match route(&placement.target, ctx, &observe) {
+                Err(kind) => FileState::Blocked(kind),
+                Ok(r) => match observe(&placement.target) {
+                    o if points_to(&o, &placement.source, &r.real_parent) => FileState::Linked,
+                    Observed::Missing => FileState::Missing,
+                    o => FileState::Occupied(o),
+                },
+            };
+            (placement, state)
+        })
+        .collect()
 }
 
 /// Which links to remove: only those that point to the package's own file.
@@ -367,12 +520,30 @@ pub struct UnlinkPlan {
     pub left: Vec<(Placement, Observed)>,
 }
 
-pub fn plan_unlink(packages: &[PackageFiles], observe: impl Fn(&Path) -> Observed) -> UnlinkPlan {
+/// Plan removing the links of `packages`' files. A file a pull deleted is
+/// seen only if the caller names it (where those names come from is the
+/// service's to decide, issue #9); its link then dangles, and still counts
+/// as the package's.
+pub fn plan_unlink(
+    packages: &[PackageFiles],
+    ctx: &PlanContext,
+    observe: impl Fn(&Path) -> Observed,
+) -> UnlinkPlan {
     let mut plan = UnlinkPlan::default();
     for placement in packages.iter().flat_map(PackageFiles::placements) {
+        // The real directory the link sits in, to read a relative link
+        // against; where the way is blocked, the path as written.
+        let dir = match route(&placement.target, ctx, &observe) {
+            Ok(r) => r.real_parent,
+            Err(_) => placement
+                .target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+        };
         match observe(&placement.target) {
             Observed::Missing => {}
-            o if points_to(&o, &placement.source) => plan.remove.push(placement),
+            o if points_to(&o, &placement.source, &dir) => plan.remove.push(placement),
             o => plan.left.push((placement, o)),
         }
     }
@@ -380,385 +551,4 @@ pub fn plan_unlink(packages: &[PackageFiles], observe: impl Fn(&Path) -> Observe
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::{Glob, Target};
-
-    const HOME: &str = "/home/u";
-    const REPO: &str = "/home/u/dotfiles";
-
-    fn ctx() -> PlanContext {
-        PlanContext {
-            home: HOME.into(),
-            repo: REPO.into(),
-        }
-    }
-
-    fn name(s: &str) -> PackageName {
-        PackageName::new(s).unwrap()
-    }
-
-    fn rels(files: &[&str]) -> Vec<RelPath> {
-        files.iter().map(|f| RelPath::new(f).unwrap()).collect()
-    }
-
-    /// An implicit package: `<repo>/<name>` into `~/.config/<name>`.
-    fn pkg(n: &str, files: &[&str]) -> PackageFiles {
-        PackageFiles::new(
-            name(n),
-            &PackageSpec::implicit(&name(n)),
-            &ctx(),
-            rels(files),
-        )
-    }
-
-    /// A package from `<repo>/<name>` straight into `$HOME`.
-    fn home_pkg(n: &str, files: &[&str]) -> PackageFiles {
-        let spec = PackageSpec {
-            target: Target::home(),
-            ..PackageSpec::implicit(&name(n))
-        };
-        PackageFiles::new(name(n), &spec, &ctx(), rels(files))
-    }
-
-    /// A world: everything listed, the rest missing; `/home/u` and
-    /// `/home/u/.config` are directories.
-    fn world(entries: Vec<(&str, Observed)>) -> impl Fn(&Path) -> Observed {
-        let mut map: HashMap<PathBuf, Observed> = entries
-            .into_iter()
-            .map(|(p, o)| (PathBuf::from(p), o))
-            .collect();
-        map.entry(HOME.into()).or_insert(Observed::Dir);
-        map.entry(format!("{HOME}/.config").into())
-            .or_insert(Observed::Dir);
-        move |p| map.get(p).cloned().unwrap_or(Observed::Missing)
-    }
-
-    fn link(dest: &str) -> Observed {
-        Observed::Link {
-            dest: dest.into(),
-            resolved: Some(dest.into()),
-            resolved_is_dir: false,
-        }
-    }
-
-    fn dir_link(dest: &str) -> Observed {
-        Observed::Link {
-            dest: dest.into(),
-            resolved: Some(dest.into()),
-            resolved_is_dir: true,
-        }
-    }
-
-    #[test]
-    fn package_files_are_placed_by_the_spec() {
-        let p = pkg("nvim", &["init.lua"]);
-        let placed: Vec<_> = p.placements().collect();
-        assert_eq!(
-            placed[0].source,
-            Path::new("/home/u/dotfiles/nvim/init.lua")
-        );
-        assert_eq!(placed[0].target, Path::new("/home/u/.config/nvim/init.lua"));
-
-        let root = PackageSpec {
-            source: None,
-            files: Some(rels(&[".zshrc"])),
-            target: Target::home(),
-            ignore: vec![],
-            os: vec![],
-        };
-        let z = PackageFiles::new(name("zsh"), &root, &ctx(), rels(&[".zshrc"]));
-        let placed: Vec<_> = z.placements().collect();
-        assert_eq!(placed[0].source, Path::new("/home/u/dotfiles/.zshrc"));
-        assert_eq!(placed[0].target, Path::new("/home/u/.zshrc"));
-    }
-
-    #[test]
-    fn ignored_and_never_linked_names_are_dropped_at_any_depth() {
-        let spec = PackageSpec {
-            ignore: vec![Glob::new("*.bak").unwrap()],
-            ..PackageSpec::implicit(&name("x"))
-        };
-        let files = rels(&[
-            "keep.conf",
-            "sub/keep.lua",
-            "sub/.git/config",
-            "deep/a/b/.GIT/HEAD",
-            "old.bak",
-            "dir.bak/inside",
-            "sub/.DS_Store",
-            "sub/homr.toml",
-        ]);
-        let p = PackageFiles::new(name("x"), &spec, &ctx(), files);
-        let kept: Vec<&str> = p.files().iter().map(RelPath::as_str).collect();
-        assert_eq!(kept, ["keep.conf", "sub/keep.lua"]);
-    }
-
-    #[test]
-    fn links_missing_files_and_keeps_existing_links() {
-        let p = pkg("nvim", &["init.lua", "lua/a.lua"]);
-        let w = world(vec![
-            ("/home/u/.config/nvim", Observed::Dir),
-            (
-                "/home/u/.config/nvim/init.lua",
-                link("/home/u/dotfiles/nvim/init.lua"),
-            ),
-        ]);
-        let ready = plan_link(&[p], &ctx(), ConflictPolicy::Refuse, w)
-            .ready()
-            .unwrap();
-        assert!(matches!(ready.steps()[0], Step::AlreadyLinked(_)));
-        assert!(!ready.steps()[0].changes());
-        assert!(matches!(ready.steps()[1], Step::Link(_)));
-        assert_eq!(
-            ready.steps()[1].placement().target,
-            Path::new("/home/u/.config/nvim/lua/a.lua")
-        );
-    }
-
-    #[test]
-    fn a_relative_link_that_leads_here_counts_as_linked() {
-        let p = home_pkg("zsh", &[".zshrc"]);
-        let w = world(vec![(
-            "/home/u/.zshrc",
-            Observed::Link {
-                dest: "dotfiles/zsh/.zshrc".into(),
-                resolved: Some("/home/u/dotfiles/zsh/.zshrc".into()),
-                resolved_is_dir: false,
-            },
-        )]);
-        let plan = plan_link(&[p], &ctx(), ConflictPolicy::Refuse, w);
-        assert!(matches!(
-            plan.ready().unwrap().steps()[0],
-            Step::AlreadyLinked(_)
-        ));
-    }
-
-    #[test]
-    fn occupied_targets_conflict_unless_a_policy_resolves_them() {
-        let w = || {
-            world(vec![
-                ("/home/u/.config/x", Observed::Dir),
-                ("/home/u/.config/x/a", Observed::File),
-                ("/home/u/.config/x/b", Observed::Dir),
-                ("/home/u/.config/x/c", link("/elsewhere")),
-            ])
-        };
-        let p = || pkg("x", &["a", "b", "c"]);
-
-        let refuse = plan_link(&[p()], &ctx(), ConflictPolicy::Refuse, w());
-        assert_eq!(refuse.conflicts().len(), 3);
-        assert!(refuse.conflicts().iter().all(|c| c.kind.resolvable()));
-        assert!(refuse.ready().is_err());
-
-        let backup = plan_link(&[p()], &ctx(), ConflictPolicy::Backup, w());
-        let ready = backup.ready().unwrap();
-        assert!(
-            ready
-                .steps()
-                .iter()
-                .all(|s| matches!(s, Step::BackupThenLink(..)))
-        );
-
-        let adopt = plan_link(&[p()], &ctx(), ConflictPolicy::Adopt, w());
-        assert!(matches!(adopt.steps()[0], Step::AdoptThenLink(_)));
-        let kinds: Vec<_> = adopt.conflicts().iter().map(|c| &c.kind).collect();
-        assert_eq!(
-            kinds.len(),
-            2,
-            "a directory and a foreign link can't be adopted"
-        );
-        assert!(
-            kinds
-                .iter()
-                .all(|k| matches!(k, ConflictKind::CannotAdopt(_)))
-        );
-    }
-
-    #[test]
-    fn blocked_parents_stop_every_policy() {
-        let dangling = Observed::Link {
-            dest: "/gone".into(),
-            resolved: None,
-            resolved_is_dir: false,
-        };
-        let blockers = [
-            Observed::File,
-            Observed::Other,
-            link("/some/file"),
-            dangling,
-            // A whole-directory link into the repository (stow's folding):
-            // writing below it would write into the repository.
-            dir_link("/home/u/dotfiles/nvim"),
-        ];
-        for blocker in blockers {
-            for policy in [
-                ConflictPolicy::Refuse,
-                ConflictPolicy::Backup,
-                ConflictPolicy::Adopt,
-            ] {
-                let w = world(vec![("/home/u/.config/nvim", blocker.clone())]);
-                let plan = plan_link(&[pkg("nvim", &["lua/init.lua"])], &ctx(), policy, w);
-                assert!(plan.steps().is_empty(), "{blocker:?} {policy:?}");
-                let kind = &plan.conflicts()[0].kind;
-                assert!(
-                    matches!(kind, ConflictKind::BlockedParent { parent, .. }
-                        if parent == Path::new("/home/u/.config/nvim")),
-                    "{blocker:?} {policy:?}: {kind:?}"
-                );
-                assert!(!kind.resolvable());
-            }
-        }
-    }
-
-    #[test]
-    fn a_blocked_parent_higher_up_is_found_too() {
-        let w = world(vec![("/home/u/.config", Observed::File)]);
-        let plan = plan_link(
-            &[pkg("nvim", &["init.lua"])],
-            &ctx(),
-            ConflictPolicy::Refuse,
-            w,
-        );
-        assert!(matches!(
-            &plan.conflicts()[0].kind,
-            ConflictKind::BlockedParent { parent, .. } if parent == Path::new("/home/u/.config")
-        ));
-    }
-
-    #[test]
-    fn a_parent_linked_to_a_directory_outside_the_repo_is_followed() {
-        let w = world(vec![("/home/u/.config", dir_link("/data/config"))]);
-        let plan = plan_link(
-            &[pkg("nvim", &["init.lua"])],
-            &ctx(),
-            ConflictPolicy::Refuse,
-            w,
-        );
-        assert!(plan.ready().is_ok());
-    }
-
-    #[test]
-    fn a_target_outside_home_is_refused() {
-        let elsewhere = PlanContext {
-            home: "/home/u".into(),
-            repo: REPO.into(),
-        };
-        // Built against another home, planned against this one.
-        let other = PlanContext {
-            home: "/home/v".into(),
-            repo: REPO.into(),
-        };
-        let p = PackageFiles::new(
-            name("x"),
-            &PackageSpec::implicit(&name("x")),
-            &other,
-            rels(&["a"]),
-        );
-        let plan = plan_link(&[p], &elsewhere, ConflictPolicy::Backup, world(vec![]));
-        assert_eq!(plan.conflicts()[0].kind, ConflictKind::OutsideHome);
-    }
-
-    #[test]
-    fn a_target_inside_the_repo_is_refused() {
-        let spec = PackageSpec {
-            target: Target::parse("~/dotfiles/x").unwrap(),
-            ..PackageSpec::implicit(&name("x"))
-        };
-        let p = PackageFiles::new(name("x"), &spec, &ctx(), rels(&["a"]));
-        let w = world(vec![("/home/u/dotfiles", Observed::Dir)]);
-        let plan = plan_link(&[p], &ctx(), ConflictPolicy::Backup, w);
-        assert_eq!(plan.conflicts()[0].kind, ConflictKind::InsideRepo);
-        assert!(!plan.conflicts()[0].kind.resolvable());
-    }
-
-    #[test]
-    fn two_packages_cant_claim_one_target() {
-        let plan = plan_link(
-            &[home_pkg("a", &[".zshrc"]), home_pkg("b", &[".zshrc"])],
-            &ctx(),
-            ConflictPolicy::Backup,
-            world(vec![]),
-        );
-        assert_eq!(plan.conflicts().len(), 1);
-        assert!(matches!(
-            &plan.conflicts()[0].kind,
-            ConflictKind::SameTarget { other } if other.as_str() == "a"
-        ));
-    }
-
-    #[test]
-    fn every_conflict_is_listed_at_once() {
-        let w = world(vec![
-            ("/home/u/.config/x", Observed::Dir),
-            ("/home/u/.config/x/a", Observed::File),
-            ("/home/u/.config/x/b", Observed::File),
-        ]);
-        let plan = plan_link(
-            &[pkg("x", &["a", "b", "c"])],
-            &ctx(),
-            ConflictPolicy::Refuse,
-            w,
-        );
-        assert_eq!(plan.conflicts().len(), 2);
-        assert_eq!(plan.steps().len(), 1);
-    }
-
-    #[test]
-    fn descriptions_filter_paths_from_outside() {
-        let o = link("/x\x1b[2J\u{202e}y");
-        assert_eq!(o.describe(), "a link to /x[2Jy");
-        let kind = ConflictKind::BlockedParent {
-            parent: "/home/u/\x1b]0;pwned\x07".into(),
-            observed: Observed::File,
-        };
-        let text = kind.describe();
-        assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
-    }
-
-    #[test]
-    fn unlink_removes_only_our_links() {
-        let p = pkg("x", &["mine", "theirs", "file", "gone"]);
-        let w = world(vec![
-            ("/home/u/.config/x/mine", link("/home/u/dotfiles/x/mine")),
-            ("/home/u/.config/x/theirs", link("/elsewhere")),
-            ("/home/u/.config/x/file", Observed::File),
-        ]);
-        let plan = plan_unlink(&[p], w);
-        assert_eq!(plan.remove.len(), 1);
-        assert_eq!(plan.remove[0].rel.as_str(), "mine");
-        assert_eq!(plan.left.len(), 2);
-    }
-
-    #[test]
-    fn a_dangling_link_to_a_deleted_source_is_still_ours() {
-        let p = pkg("x", &["deleted"]);
-        let w = world(vec![(
-            "/home/u/.config/x/deleted",
-            Observed::Link {
-                dest: "/home/u/dotfiles/x/deleted".into(),
-                resolved: None,
-                resolved_is_dir: false,
-            },
-        )]);
-        assert_eq!(plan_unlink(&[p], w).remove.len(), 1);
-    }
-
-    #[test]
-    fn file_states() {
-        let p = pkg("x", &["a"]);
-        let placement = p.placements().next().unwrap();
-        assert_eq!(
-            file_state(&placement, link("/home/u/dotfiles/x/a")),
-            FileState::Linked
-        );
-        assert_eq!(
-            file_state(&placement, Observed::Missing),
-            FileState::Missing
-        );
-        assert_eq!(
-            file_state(&placement, Observed::File),
-            FileState::Occupied(Observed::File)
-        );
-    }
-}
+mod tests;
