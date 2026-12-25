@@ -11,8 +11,11 @@ permissions:
 # Third-party actions are pinned by commit SHA (supply-chain safety);
 # Dependabot keeps the pins and their version comments up to date.
 
+# A pull request's newer push cancels its older run. Pushes to main each get
+# a group of their own (by commit), so quick merges never cancel a pending
+# run, and every merge is tested on macOS.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -42,7 +45,9 @@ jobs:
             range="$BEFORE $AFTER"
           fi
           # If the diff fails (e.g. a new branch has no "before"), run everything.
-          if files=$(git diff --name-only $range); then
+          # --no-renames: a rename is then listed as its old and new path, so moving
+          # code into docs/ still counts as a code change.
+          if files=$(git diff --name-only --no-renames $range); then
             code=$(printf '%s\n' "$files" | sed '/^$/d' | .github/ci/code-changed.sh)
           else
             code=true
@@ -95,15 +100,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Everything the tests need is downloaded first, so they run offline.
       - run: cargo fetch --locked
-      # A dead proxy: homr makes no network calls, and its git tests use a
-      # local bare repository as the remote. Anything that tries the
-      # network fails here. NO_PROXY names a host nothing uses, so a
-      # runner's own exceptions can't turn this off.
+      # homr's tests should need no network: git tests use a local bare
+      # repository as the remote. Two guards, each for what it covers:
+      # - GIT_ALLOW_PROTOCOL=file: git may use local paths only, so a test
+      #   that reaches for an https, ssh or git:// remote fails.
+      # - A dead proxy, in both cases (curl reads only the lowercase
+      #   http_proxy for http:// URLs): HTTP clients that honour proxy
+      #   variables fail. no_proxy names a host nothing uses, so a runner's
+      #   own exceptions can't turn this off.
+      # Neither stops a program that opens sockets itself and ignores proxies.
       - run: cargo test --workspace --locked --offline
         env:
+          GIT_ALLOW_PROTOCOL: file
           HTTP_PROXY: http://127.0.0.1:9
           HTTPS_PROXY: http://127.0.0.1:9
           NO_PROXY: example.invalid
+          http_proxy: http://127.0.0.1:9
+          https_proxy: http://127.0.0.1:9
+          no_proxy: example.invalid
 
   # Broken or private doc links fail, like clippy warnings.
   doc:
