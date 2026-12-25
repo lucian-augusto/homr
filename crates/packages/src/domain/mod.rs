@@ -15,7 +15,7 @@ mod warning;
 pub use error::PackagesError;
 pub use found::{Entry, Listing, Located, Scan, locate};
 pub use glob::Glob;
-pub use manifest::{Manifest, ManifestError, Os, PackageSpec, Target};
+pub use manifest::{Absence, Manifest, ManifestError, Os, PackageSpec, Target};
 pub use plan::{
     Conflict, ConflictKind, ConflictPolicy, LinkPlan, Observed, PackageFiles, Placement,
     PlanContext, ReadyPlan, Removal, Step, UnlinkPlan, deleted_files, file_states, plan_link,

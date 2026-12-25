@@ -5,10 +5,10 @@ use std::sync::Arc;
 use homr_kernel::{PackageName, ProfileName, RelPath, text};
 
 use crate::domain::{
-    ApplyRequest, ConflictPolicy, Entry, LinkReport, LinkRequest, Located, Manifest, Os, Outcome,
-    Overview, PackageFiles, PackageSpec, PackageStatus, PackagesError, PlanContext, Selection,
-    Skipped, UnlinkReport, UnlinkRequest, Warning, deleted_files, file_states, locate, plan_link,
-    plan_unlink,
+    Absence, ApplyRequest, ConflictPolicy, Entry, LinkReport, LinkRequest, Located, Manifest, Os,
+    Outcome, Overview, PackageFiles, PackageSpec, PackageStatus, PackagesError, PlanContext,
+    Selection, Skipped, UnlinkReport, UnlinkRequest, Warning, deleted_files, file_states, locate,
+    plan_link, plan_unlink,
 };
 use crate::port::inbound::{BrowsePackages, LinkPackages};
 use crate::port::outbound::{PackageSource, SelectionStore, TargetFs};
@@ -35,6 +35,7 @@ impl fmt::Debug for PackagesService {
 /// The repository as one call sees it.
 struct Loaded {
     ctx: PlanContext,
+    top_dirs: Vec<String>,
     manifest: Manifest,
     specs: BTreeMap<PackageName, PackageSpec>,
     warnings: Vec<Warning>,
@@ -82,6 +83,7 @@ impl PackagesService {
             specs: manifest.packages(&top_dirs),
             warnings: manifest.skipped_dirs(&top_dirs),
             manifest,
+            top_dirs,
         })
     }
 
@@ -136,6 +138,19 @@ impl PackagesService {
         let listing = self.source.files(spec)?;
         let files = PackageFiles::new(name.clone(), spec, &loaded.ctx, listing.files);
         Ok((files, listing.skipped))
+    }
+
+    /// A package's files; what its source holds that homr won't link goes
+    /// to `skipped`, under its name.
+    fn listed(
+        &self,
+        name: &PackageName,
+        spec: &PackageSpec,
+        skipped: &mut Vec<(PackageName, Skipped)>,
+    ) -> Result<Vec<RelPath>, PackagesError> {
+        let listing = self.source.files(spec)?;
+        skipped.extend(listing.skipped.into_iter().map(|s| (name.clone(), s)));
+        Ok(listing.files)
     }
 
     /// The names a profile, or else the selection, asks for; those this
@@ -293,28 +308,41 @@ impl LinkPackages for PackagesService {
         // if left (a scan finds links of every kind).
         let mut scanned = BTreeSet::new();
         for name in &names {
-            // A selected package that left the repository is looked for
-            // where an undeclared package goes: its declaration, if it had
-            // one, left with it.
-            let gone;
+            // A selected package that is no package now is looked for as an
+            // undeclared package: where it goes, with what its folder holds
+            // if it is still there. Its declaration, if it had one, is gone.
+            let implicit;
+            let mut absence = None;
             let (spec, files) = match loaded.specs.get(name) {
-                Some(spec) => {
-                    let listing = self.source.files(spec)?;
-                    skipped.extend(listing.skipped.into_iter().map(|s| (name.clone(), s)));
-                    (spec, listing.files)
-                }
+                Some(spec) => (spec, self.listed(name, spec, &mut skipped)?),
                 None if selection.is_active(name) => {
-                    gone = PackageSpec::implicit(name);
-                    (&gone, Vec::new())
+                    implicit = PackageSpec::implicit(name);
+                    let why = loaded.manifest.absence(name, &loaded.top_dirs);
+                    if let Absence::Claimed(by) = &why {
+                        let theirs = &loaded.specs[by];
+                        if theirs.source == implicit.source && theirs.target == implicit.target {
+                            return Err(PackagesError::TakenOver {
+                                package: name.clone(),
+                                by: by.clone(),
+                            });
+                        }
+                    }
+                    let files = match why {
+                        Absence::Missing => Vec::new(),
+                        _ => self.listed(name, &implicit, &mut skipped)?,
+                    };
+                    absence = Some(why);
+                    (&implicit, files)
                 }
                 None => return Err(PackagesError::UnknownPackage(name.clone())),
             };
             let found = PackageFiles::new(name.clone(), spec, &loaded.ctx, files.clone());
             let dir = found.target_root().to_string_lossy().into_owned();
-            if !loaded.specs.contains_key(name) {
+            if let Some(absence) = absence {
                 warnings.push(Warning::GoneUnlinked {
                     package: name.clone(),
                     dir: dir.clone(),
+                    absence,
                 });
             }
             let scan = self.fs.links_below(found.target_root())?;

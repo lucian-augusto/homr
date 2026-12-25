@@ -2,6 +2,8 @@
 
 use homr_kernel::{PackageName, text};
 
+use super::Absence;
+
 /// Something worth saying that doesn't stop the command. Text from outside
 /// homr is kept as found: print it with [`Warning::describe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,9 +17,13 @@ pub enum Warning {
     OtherOs { package: PackageName, only: String },
     /// A package this machine had selected, no longer in the repository.
     Gone(PackageName),
-    /// A package that left the repository was unlinked: its links were
-    /// looked for only where an undeclared package goes, `dir`.
-    GoneUnlinked { package: PackageName, dir: String },
+    /// A selected package that is no package now was unlinked: its links
+    /// were looked for only where an undeclared package goes, `dir`.
+    GoneUnlinked {
+        package: PackageName,
+        dir: String,
+        absence: Absence,
+    },
     /// The scan for links to deleted files stopped at its limits: links
     /// further down weren't looked at.
     ScanIncomplete { dir: String },
@@ -44,12 +50,28 @@ impl Warning {
                 "{package} was selected here, but the repository no longer has it: \
                  unlink it to remove its links and drop it"
             ),
-            Self::GoneUnlinked { package, dir } => format!(
-                "{package} is no longer in the repository: its links were looked for in {}, \
-                 where an undeclared package goes; if homr.toml gave it another target, \
-                 links there remain",
-                text::plain(dir)
-            ),
+            Self::GoneUnlinked {
+                package,
+                dir,
+                absence,
+            } => {
+                let dir = text::plain(dir);
+                match absence {
+                    Absence::Missing => format!(
+                        "{package} is no longer in the repository: its links were looked for in \
+                         {dir}, where an undeclared package goes; if homr.toml gave it another \
+                         target, links there remain"
+                    ),
+                    Absence::Ignored => format!(
+                        "{package} is no package now: homr.toml ignores its folder; its links \
+                         were looked for in {dir}"
+                    ),
+                    Absence::Claimed(by) => format!(
+                        "{package} is no package now: its folder is package {by}'s source; its \
+                         links were looked for in {dir}"
+                    ),
+                }
+            }
             Self::ScanIncomplete { dir } => format!(
                 "couldn't look everywhere below {} for links to deleted files: \
                  the walk hit its limit",
