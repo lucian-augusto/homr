@@ -1,0 +1,62 @@
+# cargo-deny: supply-chain checks run in CI (`cargo deny check`).
+
+[graph]
+# The platforms homr ships on; dependencies for other targets are ignored.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# RustSec advisories: vulnerable, unmaintained and yanked crates fail the build.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licenses compatible with homr's MIT OR Apache-2.0.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # Weak (file-level) copyleft, used unmodified through `dirs`.
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# homr does no networking of its own: git does. No TLS stack, HTTP client or
+# git library may creep in through a dependency.
+deny = [
+    { crate = "openssl", reason = "homr makes no network calls; git does" },
+    { crate = "openssl-sys", reason = "homr makes no network calls; git does" },
+    { crate = "native-tls", reason = "homr makes no network calls; git does" },
+    { crate = "rustls", reason = "homr makes no network calls; git does" },
+    { crate = "reqwest", reason = "homr makes no network calls; git does" },
+    { crate = "ureq", reason = "homr makes no network calls; git does" },
+    { crate = "hyper", reason = "homr makes no network calls; git does" },
+    { crate = "curl", reason = "homr makes no network calls; git does" },
+    { crate = "curl-sys", reason = "homr makes no network calls; git does" },
+    { crate = "git2", reason = "homr runs the user's git (credentials, signing, config)" },
+    { crate = "libgit2-sys", reason = "homr runs the user's git (credentials, signing, config)" },
+    { crate = "gix", reason = "homr runs the user's git (credentials, signing, config)" },
+]
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
