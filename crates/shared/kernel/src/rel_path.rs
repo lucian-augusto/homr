@@ -1,9 +1,8 @@
 //! A relative path that can't climb out of the directory it is joined to.
 
-use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::KernelError;
+use crate::{KernelError, text};
 
 const KIND: &str = "relative path";
 const MAX_LEN: usize = 4096;
@@ -61,14 +60,26 @@ impl RelPath {
         Self::new(&format!("{}/{name}", self.0))
     }
 
-    /// `self` followed by `other`.
-    pub fn join(&self, other: &RelPath) -> RelPath {
-        // Both are valid, so their concatenation is.
-        RelPath(format!("{}/{}", self.0, other.0))
+    /// `self` followed by `other`. Checked again: both parts are plain, but
+    /// together they may be longer than a path may be.
+    pub fn join(&self, other: &RelPath) -> Result<RelPath, KernelError> {
+        Self::new(&format!("{}/{}", self.0, other.0))
     }
 
+    /// The path exactly as built: for joining and comparing, never for
+    /// printing (it may hold control or bidi characters; see [`display`]).
+    ///
+    /// [`display`]: RelPath::display
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The path for the terminal, through [`text::plain`]: control, bidi,
+    /// zero-width and tag characters dropped. Not the path itself, so it is
+    /// never parsed back or used to reach a file. There is no `Display`, so
+    /// `to_string()` can't stand in for either.
+    pub fn display(&self) -> String {
+        text::plain(&self.0)
     }
 
     /// The path for the platform, to join to a base directory.
@@ -91,12 +102,6 @@ impl RelPath {
         self.0
             .rsplit_once('/')
             .map(|(head, _)| RelPath(head.to_owned()))
-    }
-}
-
-impl fmt::Display for RelPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
     }
 }
 
@@ -136,10 +141,31 @@ mod tests {
         assert_eq!(p.parent().unwrap().as_str(), "a/b");
         assert_eq!(RelPath::new("a").unwrap().parent(), None);
         let q = RelPath::new("x/y").unwrap();
-        assert_eq!(p.join(&q).as_str(), "a/b/c/x/y");
+        assert_eq!(p.join(&q).unwrap().as_str(), "a/b/c/x/y");
         assert_eq!(p.child("d").unwrap().as_str(), "a/b/c/d");
         assert!(p.child("..").is_err());
         assert!(p.child("d/e").is_err());
         assert_eq!(p.to_path_buf(), PathBuf::from("a").join("b").join("c"));
+    }
+
+    #[test]
+    fn join_refuses_a_path_past_the_length_limit() {
+        let half = RelPath::new(&"a".repeat(MAX_LEN / 2)).unwrap();
+        assert!(
+            half.join(&half)
+                .unwrap_err()
+                .to_string()
+                .contains("too long")
+        );
+        let longest = RelPath::new(&"a".repeat(MAX_LEN)).unwrap();
+        assert!(longest.join(&RelPath::new("b").unwrap()).is_err());
+    }
+
+    #[test]
+    fn display_filters_but_as_str_keeps_the_path_exact() {
+        let raw = "conf/a\x1b[31mb\u{202e}c";
+        let p = RelPath::new(raw).unwrap();
+        assert_eq!(p.as_str(), raw);
+        assert_eq!(p.display(), "conf/a[31mbc");
     }
 }

@@ -36,14 +36,21 @@ exceptions = [
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
-# homr does no networking of its own: git does. No TLS stack or git library
-# may creep in through a dependency.
+# homr does no networking of its own: git does. No TLS stack, HTTP client or
+# git library may creep in through a dependency.
 deny = [
     { crate = "openssl", reason = "homr makes no network calls; git does" },
     { crate = "openssl-sys", reason = "homr makes no network calls; git does" },
     { crate = "native-tls", reason = "homr makes no network calls; git does" },
+    { crate = "rustls", reason = "homr makes no network calls; git does" },
     { crate = "reqwest", reason = "homr makes no network calls; git does" },
+    { crate = "ureq", reason = "homr makes no network calls; git does" },
+    { crate = "hyper", reason = "homr makes no network calls; git does" },
+    { crate = "curl", reason = "homr makes no network calls; git does" },
+    { crate = "curl-sys", reason = "homr makes no network calls; git does" },
     { crate = "git2", reason = "homr runs the user's git (credentials, signing, config)" },
+    { crate = "libgit2-sys", reason = "homr runs the user's git (credentials, signing, config)" },
+    { crate = "gix", reason = "homr runs the user's git (credentials, signing, config)" },
 ]
 allow-wildcard-paths = true
 

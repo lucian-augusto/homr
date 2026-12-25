@@ -16,9 +16,6 @@ fn check(kind: &'static str, value: &str) -> Result<(), KernelError> {
     if value.is_empty() {
         return invalid("it is empty");
     }
-    if value.len() > MAX_LEN {
-        return invalid("it is longer than 64 characters");
-    }
     if value.starts_with('.') || value.starts_with('-') {
         return invalid("it starts with '.' or '-'");
     }
@@ -27,6 +24,10 @@ fn check(kind: &'static str, value: &str) -> Result<(), KernelError> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return invalid("only letters, digits, '.', '_' and '-' are allowed");
+    }
+    // All ASCII by now, so its length in bytes is its length in characters.
+    if value.len() > MAX_LEN {
+        return invalid("it is longer than 64 characters");
     }
     Ok(())
 }
@@ -111,6 +112,12 @@ mod tests {
         }
         assert!(PackageName::new(&"a".repeat(65)).is_err());
         assert!(PackageName::new(&"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn a_short_name_of_wide_characters_is_refused_for_its_alphabet_not_its_length() {
+        let err = PackageName::new(&"é".repeat(40)).unwrap_err().to_string();
+        assert!(err.contains("only letters"), "{err}");
     }
 
     #[test]
