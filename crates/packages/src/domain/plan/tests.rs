@@ -801,3 +801,19 @@ fn targets_differing_only_in_case_clash_in_the_plan() {
     let plan = plan_link(&[a, b], &ctx(), ConflictPolicy::Backup, linked);
     assert!(case_only(&plan), "one linked: {:?}", plan.conflicts());
 }
+
+/// Review of #12 round 2 (optional): one target inside another's place
+/// that differs only in case clashes too.
+#[test]
+fn a_target_inside_a_place_differing_only_in_case_clashes() {
+    let a = pkg_to("a", "~/.config/App", &ctx(), &["a"]);
+    let b = pkg_to("b", "~/.config/app", &ctx(), &["a/b"]);
+    let plan = plan_link(&[a, b], &ctx(), ConflictPolicy::Backup, world(vec![]));
+    assert!(
+        matches!(plan.conflicts(), [c] if c.placement.package.as_str() == "b"
+            && matches!(&c.kind, ConflictKind::CaseOnly { other, at }
+                if other.as_str() == "a" && at == Path::new("/home/u/.config/App/a"))),
+        "{:?}",
+        plan.conflicts()
+    );
+}

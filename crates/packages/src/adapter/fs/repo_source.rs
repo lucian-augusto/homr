@@ -42,18 +42,53 @@ enum Found {
     Link,
     Special,
     Missing,
+    /// The walk's budget ran out before the name was found.
+    Stopped,
+}
+
+/// Entries read so far, against a limit: the walk's listings and the
+/// lookups of names alike.
+#[derive(Debug)]
+struct Budget {
+    read: usize,
+    limit: usize,
+}
+
+impl Budget {
+    fn unlimited() -> Self {
+        Self {
+            read: 0,
+            limit: usize::MAX,
+        }
+    }
+
+    /// One more entry read; false once past the limit.
+    fn take(&mut self) -> bool {
+        self.read = self.read.saturating_add(1);
+        self.read <= self.limit
+    }
+}
+
+/// What a lookup of one name in a folder saw.
+enum Seen {
+    Is(FileType),
+    Missing,
+    Stopped,
 }
 
 /// Find `rel` below `base` one part at a time, each by its exact name
 /// among the directory's entries, never by opening the path: on a
 /// case-insensitive disk, `Kitty` (or an accent written the other way)
 /// would open another name. A link is reported, never gone through.
-fn find_exact(base: &Path, rel: &RelPath) -> Result<Found, PackagesError> {
+/// Every entry read counts against `budget`.
+fn find_exact(base: &Path, rel: &RelPath, budget: &mut Budget) -> Result<Found, PackagesError> {
     let mut dir = base.to_path_buf();
     let parts: Vec<&str> = rel.parts().collect();
     for (i, part) in parts.iter().enumerate() {
-        let Some(kind) = entry_type(&dir, part)? else {
-            return Ok(Found::Missing);
+        let kind = match entry_type(&dir, part, budget)? {
+            Seen::Is(kind) => kind,
+            Seen::Missing => return Ok(Found::Missing),
+            Seen::Stopped => return Ok(Found::Stopped),
         };
         let last = i + 1 == parts.len();
         dir.push(part);
@@ -76,38 +111,53 @@ fn find_exact(base: &Path, rel: &RelPath) -> Result<Found, PackagesError> {
 }
 
 /// The type of the entry named exactly `name` in `dir`, without following
-/// it; `None` if there is none (or `dir` isn't a readable directory).
-fn entry_type(dir: &Path, name: &str) -> Result<Option<FileType>, PackagesError> {
+/// it; missing if there is none (or `dir` isn't there).
+fn entry_type(dir: &Path, name: &str, budget: &mut Budget) -> Result<Seen, PackagesError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Seen::Missing),
         Err(e) => return Err(PackagesError::io("listing", dir, e)),
     };
     for entry in entries {
+        if !budget.take() {
+            return Ok(Seen::Stopped);
+        }
         let entry = entry.map_err(|e| PackagesError::io("listing", dir, e))?;
         if entry.file_name().to_str() == Some(name) {
             let kind = entry
                 .file_type()
                 .map_err(|e| PackagesError::io("reading", &entry.path(), e))?;
-            return Ok(Some(kind));
+            return Ok(Seen::Is(kind));
         }
     }
-    Ok(None)
+    Ok(Seen::Missing)
+}
+
+/// How a skipped folder is shown: its path below the source, or `.` for
+/// the source itself.
+fn shown_dir(rel: Option<&RelPath>) -> String {
+    rel.map_or_else(|| ".".to_owned(), |r| r.as_str().to_owned())
 }
 
 /// A walk below a package's source, bounded by the entries it reads (of
-/// every kind, across all of `files`), not only the files it keeps.
+/// every kind, the lookups of `files` names included), not only the files
+/// it keeps.
 struct Walk<'a> {
     spec: &'a PackageSpec,
     listing: Listing,
-    read: usize,
-    limit: usize,
+    budget: Budget,
     stopped: bool,
 }
 
 impl Walk<'_> {
     fn skip(&mut self, path: String, reason: SkipReason) {
         self.listing.skipped.push(Skipped { path, reason });
+    }
+
+    /// The budget ran out at `path`: said once, and nothing more is read.
+    fn stop(&mut self, path: String) {
+        self.stopped = true;
+        self.skip(path, SkipReason::TooMany);
     }
 
     /// Everything below `dir`, whose path below the source is `rel`.
@@ -122,10 +172,7 @@ impl Walk<'_> {
             None => name.to_owned(),
         };
         if depth > MAX_DEPTH {
-            self.skip(
-                rel.map_or(String::new(), |r| r.as_str().to_owned()),
-                SkipReason::TooMany,
-            );
+            self.skip(shown_dir(rel), SkipReason::TooMany);
             return Ok(());
         }
         if self.stopped {
@@ -133,13 +180,8 @@ impl Walk<'_> {
         }
         let mut entries = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| PackagesError::io("listing", dir, e))? {
-            self.read += 1;
-            if self.read > self.limit {
-                self.stopped = true;
-                self.skip(
-                    rel.map_or(String::new(), |r| r.as_str().to_owned()),
-                    SkipReason::TooMany,
-                );
+            if !self.budget.take() {
+                self.stop(shown_dir(rel));
                 break;
             }
             entries.push(entry.map_err(|e| PackagesError::io("listing", dir, e))?);
@@ -157,9 +199,13 @@ impl Walk<'_> {
                 continue;
             };
             // Ignored names, `.git` above all, aren't even walked.
+            if self.spec.ignores(&name) {
+                continue;
+            }
             // A file left by an adoption that stopped halfway isn't one of
-            // the package's either.
-            if self.spec.ignores(&name) || (name.starts_with('.') && name.ends_with(ADOPTING)) {
+            // the package's, but it may be the user's only copy: shown.
+            if name.starts_with('.') && name.ends_with(ADOPTING) {
+                self.skip(shown(&name), SkipReason::HalfAdopted);
                 continue;
             }
             let kind = entry
@@ -200,7 +246,7 @@ impl PackageSource for RepoSource {
     fn entries(&self, dir: Option<&RelPath>) -> Result<Vec<Entry>, PackagesError> {
         let path = match dir {
             None => self.root.clone(),
-            Some(rel) => match find_exact(&self.root, rel)? {
+            Some(rel) => match find_exact(&self.root, rel, &mut Budget::unlimited())? {
                 Found::Dir(path) => path,
                 _ => return Ok(Vec::new()),
             },
@@ -228,18 +274,21 @@ impl PackageSource for RepoSource {
         let mut walk = Walk {
             spec,
             listing: Listing::default(),
-            read: 0,
-            limit: self.limit,
+            budget: Budget {
+                read: 0,
+                limit: self.limit,
+            },
             stopped: false,
         };
         let source = match &spec.source {
             None => self.root.clone(),
-            Some(source) => match find_exact(&self.root, source)? {
+            Some(source) => match find_exact(&self.root, source, &mut walk.budget)? {
                 Found::Dir(path) => path,
                 found => {
                     let reason = match found {
                         Found::Link => SkipReason::SymlinkInRepo,
                         Found::File | Found::Special => SkipReason::Special,
+                        Found::Stopped => SkipReason::TooMany,
                         _ => SkipReason::NotFound,
                     };
                     walk.skip(source.as_str().to_owned(), reason);
@@ -253,7 +302,10 @@ impl PackageSource for RepoSource {
                 // An entry named twice is walked once.
                 let named: std::collections::BTreeSet<&RelPath> = named.iter().collect();
                 for file in named {
-                    match find_exact(&source, file)? {
+                    if walk.stopped {
+                        break;
+                    }
+                    match find_exact(&source, file, &mut walk.budget)? {
                         Found::Dir(path) => walk.dir(&path, Some(file), file.parts().count())?,
                         Found::File => walk.listing.files.push((*file).clone()),
                         Found::Link => {
@@ -261,6 +313,7 @@ impl PackageSource for RepoSource {
                         }
                         Found::Special => walk.skip(file.as_str().to_owned(), SkipReason::Special),
                         Found::Missing => walk.skip(file.as_str().to_owned(), SkipReason::NotFound),
+                        Found::Stopped => walk.stop(file.as_str().to_owned()),
                     }
                 }
             }

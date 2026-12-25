@@ -41,6 +41,10 @@ pub enum SkipReason {
     TooMany,
     /// Named in `files`, but not there.
     NotFound,
+    /// A user's file left by an adoption that stopped halfway
+    /// (`.<name>.homr-adopt`): never one of the package's, but shown, as
+    /// it may be the only copy of the user's version.
+    HalfAdopted,
 }
 
 impl SkipReason {
@@ -51,6 +55,9 @@ impl SkipReason {
             Self::Special => "not a regular file or directory",
             Self::TooMany => "past the limit of files or depth",
             Self::NotFound => "listed in homr.toml but not in the repository",
+            Self::HalfAdopted => {
+                "left by an adoption that stopped halfway: it may be your only copy of that file"
+            }
         }
     }
 }

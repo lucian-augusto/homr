@@ -241,12 +241,17 @@ fn adopt(p: &Placement) -> Result<(), PackagesError> {
     let moved = match rename_new(&p.target, &incoming) {
         Ok(()) => true,
         Err(Errno::XDEV) => {
-            if let Err(e) = copy_new(&p.target, &incoming) {
-                // A partial copy would block the next try.
-                let _ = fs::remove_file(&incoming);
-                return Err(e);
-            }
+            copy_new(&p.target, &incoming)?;
             false
+        }
+        // Left by an adoption that stopped halfway: maybe the user's only
+        // copy, so named, never replaced.
+        Err(Errno::EXIST) => {
+            return Err(PackagesError::io(
+                "adopting: a file left by an earlier adoption is in the way",
+                &incoming,
+                Errno::EXIST.into(),
+            ));
         }
         Err(e) => return Err(PackagesError::io("adopting", &p.target, e.into())),
     };
@@ -283,7 +288,8 @@ fn new_private_file(path: &Path) -> io::Result<File> {
 }
 
 /// Copy `from` to a new file `to` (never over an existing one), mode kept;
-/// private while it is written.
+/// private while it is written. If it fails after `to` was made, the
+/// partial copy is deleted; a `to` it didn't make is never touched.
 fn copy_new(from: &Path, to: &Path) -> Result<(), PackagesError> {
     let mut source = File::open(from).map_err(|e| PackagesError::io("reading", from, e))?;
     let mode = source
@@ -292,11 +298,14 @@ fn copy_new(from: &Path, to: &Path) -> Result<(), PackagesError> {
         .permissions()
         .mode();
     let mut copy = new_private_file(to).map_err(|e| PackagesError::io("copying to", to, e))?;
-    io::copy(&mut source, &mut copy).map_err(|e| PackagesError::io("copying to", to, e))?;
-    copy.set_permissions(fs::Permissions::from_mode(mode))
-        .map_err(|e| PackagesError::io("copying to", to, e))?;
-    copy.sync_all()
-        .map_err(|e| PackagesError::io("copying to", to, e))
+    // From here on `to` is homr's own: a failure deletes it.
+    let written = io::copy(&mut source, &mut copy)
+        .and_then(|_| copy.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|()| copy.sync_all());
+    written.map_err(|e| {
+        let _ = fs::remove_file(to);
+        PackagesError::io("copying to", to, e)
+    })
 }
 
 /// Refuse a plan whose targets differ only in case, before any change.
