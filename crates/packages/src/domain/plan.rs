@@ -40,10 +40,11 @@ pub enum Observed {
         /// outside it, however it was written: with `~/code -> /data/code`,
         /// the repository at `/data/code/dotfiles`, and its directory `d` a
         /// link to `/data/shared`, a link to `~/code/dotfiles/d/foo` has the
-        /// hops `/data/code/dotfiles/d` (the link `d` itself) and
-        /// `/data/shared/foo`. The adapter computes them one path part at a
-        /// time: canonicalising a destination in one call loses the links in
-        /// the middle.
+        /// hops, in order, `/home/u/code` (the link `~/code`),
+        /// `/data/code/dotfiles/d` (the link `d`) and `/data/shared/foo` (the
+        /// destination). The adapter computes them one path part at a time:
+        /// canonicalising a destination in one call loses the links in the
+        /// middle.
         hops: Vec<PathBuf>,
         /// Where it leads in the end (canonical), if it leads anywhere.
         resolved: Option<PathBuf>,
