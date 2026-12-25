@@ -1,6 +1,6 @@
 use homr_kernel::{PackageName, RelPath, text};
 
-use super::{Observed, Target};
+use super::{ConflictKind, Observed, Target};
 
 /// One file of a package, as it stands at its target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +9,9 @@ pub enum FileState {
     Missing,
     /// Something else is there.
     Occupied(Observed),
+    /// The way to it is blocked, or it lands in or around the repository:
+    /// no flag would let it be linked.
+    Blocked(ConflictKind),
 }
 
 /// Something in a package's source that homr won't link.
@@ -85,7 +88,7 @@ impl PackageStatus {
         let occupied = self
             .files
             .iter()
-            .filter(|(_, s)| matches!(s, FileState::Occupied(_)))
+            .filter(|(_, s)| matches!(s, FileState::Occupied(_) | FileState::Blocked(_)))
             .count();
         match (total, linked, occupied) {
             (0, _, _) => Summary::Empty,
@@ -135,6 +138,10 @@ mod tests {
         // Any conflict outweighs the rest.
         assert_eq!(
             status(vec![Linked, Occupied(Observed::File), Missing]).summary(),
+            Summary::Conflicts(1)
+        );
+        assert_eq!(
+            status(vec![Blocked(ConflictKind::InsideRepo), Missing]).summary(),
             Summary::Conflicts(1)
         );
     }
