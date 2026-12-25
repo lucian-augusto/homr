@@ -23,7 +23,8 @@ pub enum Warning {
     },
     /// A selected package's folder is now a declared package's source, with
     /// the same target: the links there are that package's. Unlinking the
-    /// old name left them, and only dropped it from the selection.
+    /// old name leaves them, and only drops it from the selection (not even
+    /// that in a dry run).
     TakenOver {
         package: PackageName,
         by: PackageName,
@@ -67,7 +68,7 @@ impl Warning {
             }
             Self::TakenOver { package, by } => format!(
                 "{package} is no package now: its folder and target are package {by}'s, and so \
-                 are the links there; they were left as they are, and {package} was dropped \
+                 are the links there; unlinking {package} leaves them, and only drops the name \
                  from this machine's selection"
             ),
             Self::GoneUnlinked {

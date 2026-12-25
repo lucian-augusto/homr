@@ -1091,3 +1091,36 @@ fn apply_says_why_a_selected_name_is_no_package() {
     );
     assert!(said[2].contains("homr.toml ignores its folder"), "{said:?}");
 }
+
+/// Review of #11, round 4: two packages claim `kitty/`, `alt` (first by
+/// name, another target) and `term` (same target). The links in
+/// `~/.config/kitty` are `term`'s: unlinking `kitty` leaves them.
+#[test]
+fn every_package_claiming_the_folder_is_checked_for_the_same_target() {
+    let m = manifest(
+        vec![
+            ("alt", declared("alt", Some("kitty"), None, "~/.config/alt")),
+            (
+                "term",
+                declared("term", Some("kitty"), None, "~/.config/kitty"),
+            ),
+        ],
+        vec![],
+    );
+    let w = world(
+        m,
+        &["kitty/kitty.conf"],
+        FakeFs::new(&[(KITTY_CONF, link_to(KITTY_SRC))]),
+        FakeStore::with(&["kitty"]),
+    );
+    let report = w.service.unlink(&unlink_request(&["kitty"])).unwrap();
+    assert_eq!(w.fs.done(), Vec::<String>::new());
+    assert!(w.store.get().active.is_empty());
+    assert_eq!(
+        report.warnings,
+        [Warning::TakenOver {
+            package: name("kitty"),
+            by: name("term"),
+        }]
+    );
+}
