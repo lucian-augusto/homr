@@ -230,9 +230,10 @@ impl PackagesService {
         let Ok(ready) = plan.clone().ready() else {
             return Ok(report(plan, Outcome::Refused));
         };
-        // A state file that can't be read stops the command before any
+        // A state store that would refuse stops the command before any
         // change, not after.
         self.store.load()?;
+        self.store.prepare()?;
         self.fs.apply(&ready)?;
         let mut select = Some(select);
         self.store.update(&mut |s| {
@@ -389,6 +390,7 @@ impl LinkPackages for PackagesService {
         if request.dry_run {
             return Ok(report(plan, Outcome::DryRun));
         }
+        self.store.prepare()?;
         self.fs.remove(&plan.remove)?;
         self.store.update(&mut |s| {
             for name in &names {

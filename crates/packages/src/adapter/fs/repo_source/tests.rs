@@ -137,9 +137,10 @@ fn files_entries_and_a_source_that_is_a_link() {
     assert_eq!(files(&listing), [".zshrc"]);
     assert_eq!(
         skipped(&listing),
+        // Entries are walked in order, each once.
         [
-            (".zprofile", SkipReason::SymlinkInRepo),
             (".zlogin", SkipReason::NotFound),
+            (".zprofile", SkipReason::SymlinkInRepo),
         ]
     );
 
@@ -242,4 +243,60 @@ fn the_manifest_is_read_with_care() {
     let message = source.manifest().unwrap_err().to_string();
     assert!(message.contains("symbolic link"), "{message}");
     assert!(message.starts_with("homr.toml: "), "{message}");
+}
+
+// --- Review of #12 -------------------------------------------------------------
+
+/// Finding 6: the walk is bounded by what it reads (folders and links
+/// too), across every `files` entry; this also tests the cap itself.
+#[test]
+fn the_walk_is_bounded_by_every_entry_it_reads() {
+    let repo = Repo::new(&[]);
+    for i in 0..20 {
+        fs::create_dir_all(repo.path(&format!("x/empty{i:02}/inner"))).unwrap();
+        symlink("/nowhere", repo.path(&format!("x/link{i:02}"))).unwrap();
+    }
+    let listing = repo
+        .source()
+        .with_limit(10)
+        .files(&with_source("x"))
+        .unwrap();
+    assert!(listing.files.is_empty());
+    let count = |reason| {
+        listing
+            .skipped
+            .iter()
+            .filter(|s| s.reason == reason)
+            .count()
+    };
+    assert_eq!(count(SkipReason::TooMany), 1, "{listing:?}");
+    assert!(count(SkipReason::SymlinkInRepo) < 10, "stopped early");
+
+    // An entry named twice is walked once: `empty00` and `empty01` read
+    // two entries in all (each its `inner`), within a limit of 2.
+    let twice = PackageSpec {
+        files: Some(vec![rel("empty00"), rel("empty00"), rel("empty01")]),
+        ..with_source("x")
+    };
+    let too_many = |limit| {
+        repo.source()
+            .with_limit(limit)
+            .files(&twice)
+            .unwrap()
+            .skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::TooMany)
+    };
+    assert!(!too_many(2), "walked once each");
+    // One budget across every entry.
+    assert!(too_many(1));
+}
+
+/// Finding 3: a file left by an adoption that stopped halfway is never
+/// taken for one of the package's.
+#[test]
+fn a_file_left_by_an_adoption_is_not_listed() {
+    let repo = Repo::new(&["zsh/.zshrc", "zsh/..zshrc.homr-adopt"]);
+    let listing = repo.source().files(&with_source("zsh")).unwrap();
+    assert_eq!(files(&listing), [".zshrc"]);
 }

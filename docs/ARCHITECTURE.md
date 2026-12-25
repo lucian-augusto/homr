@@ -237,15 +237,23 @@ Rules (as in revu):
     the backup is where you'd look for it. Nothing is ever deleted.
   - `--adopt` moves a **file** that is there into the repository, over the package's copy, then links
     (stow's `--adopt`): `git diff` shows what changed. Directories and foreign links can't be adopted.
-    Across disks the file is copied (mode kept) and then removed.
+    Across disks the file is copied (private while it is written, then its own mode) and then
+    removed. If adopting fails halfway, the file goes back where it was, and a partial copy is
+    deleted; a leftover `.<name>.homr-adopt` is never taken for a package's file. Adoption
+    replaces the package's copy: commit first, as uncommitted changes there are lost.
   - Neither touches what homr may not look at (permission denied): that is a conflict no flag
     resolves, as a parent it is a blocked way, and never taken for nothing.
 - **Applying** checks every step again right before making it: a link is made with `symlink(2)` and
   a file moved with a rename that refuses an existing destination (`renameat2(RENAME_NOREPLACE)`,
   `renameatx_np(RENAME_EXCL)` on macOS), so what appeared since the plan is never overwritten, and
-  what is there to move aside must still be what the plan saw. Two targets that differ only in case
-  are refused before any change: on a case-insensitive disk they are one file. A failure stops
-  applying and says how many steps were made.
+  what is there to move aside must still be what the plan saw. A disk without that rename stops with
+  an error. Two targets that differ only in case are a conflict of the plan itself (`CaseOnly`), so
+  a dry run shows it and an already-linked one counts: on a case-insensitive disk they are one file.
+  It is refused on Linux too, where `Makefile` and `makefile` could both exist; there is no flag
+  around it. A failure stops applying and says how many steps were made.
+- **The state store is checked first.** Before anything in `$HOME` changes, the state folder is
+  checked (a link refused) and its lock opened, so a store that would refuse stops the command
+  before any change, not after.
 - **Unlink** removes only links that point to the package's own file; anything else at the target is
   left and reported. A link is removed only if it still reads as it did when planned: one put back
   pointing elsewhere in the meantime is kept (`Changed`). Directories that become empty are removed,
@@ -342,7 +350,8 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    (`nvim/x -> /etc/passwd` or `-> ~/.ssh/id_ed25519`) is skipped and reported; walking never follows
    one. Non-UTF-8 names, sockets and devices are skipped too.
 5. *Bounded input.* `homr.toml` and homr's own config are refused past 64 KiB; walking stops at
-   100,000 files or depth 64 per package.
+   100,000 entries read (of every kind: folders and links count, across all of a package's
+   `files`) or depth 64 per package, and so does the scan of a target for links.
 6. *git can't be pointed elsewhere.*
    - Remote URLs are a `RemoteUrl`: `https://`, `ssh://`, `user@host:path`, `file://` or an absolute
      path. `http://` and `git://` (no encryption) are refused, as are transport helpers (`ext::…`,

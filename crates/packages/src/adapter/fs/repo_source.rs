@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use homr_kernel::RelPath;
 
+use super::home_fs::ADOPTING;
 use super::{MAX_DEPTH, MAX_FILES, manifest_dto, read_capped};
 use crate::domain::{
     Entry, Listing, Manifest, ManifestError, PackageSpec, PackagesError, SkipReason, Skipped,
@@ -15,11 +16,22 @@ use crate::port::outbound::PackageSource;
 #[derive(Debug, Clone)]
 pub struct RepoSource {
     root: PathBuf,
+    /// Entries a package's walk reads before it stops.
+    limit: usize,
 }
 
 impl RepoSource {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            limit: MAX_FILES,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
     }
 }
 
@@ -83,10 +95,13 @@ fn entry_type(dir: &Path, name: &str) -> Result<Option<FileType>, PackagesError>
     Ok(None)
 }
 
-/// A walk below a package's source, bounded.
+/// A walk below a package's source, bounded by the entries it reads (of
+/// every kind, across all of `files`), not only the files it keeps.
 struct Walk<'a> {
     spec: &'a PackageSpec,
     listing: Listing,
+    read: usize,
+    limit: usize,
     stopped: bool,
 }
 
@@ -113,10 +128,22 @@ impl Walk<'_> {
             );
             return Ok(());
         }
-        let mut entries: Vec<_> = fs::read_dir(dir)
-            .map_err(|e| PackagesError::io("listing", dir, e))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| PackagesError::io("listing", dir, e))?;
+        if self.stopped {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|e| PackagesError::io("listing", dir, e))? {
+            self.read += 1;
+            if self.read > self.limit {
+                self.stopped = true;
+                self.skip(
+                    rel.map_or(String::new(), |r| r.as_str().to_owned()),
+                    SkipReason::TooMany,
+                );
+                break;
+            }
+            entries.push(entry.map_err(|e| PackagesError::io("listing", dir, e))?);
+        }
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             if self.stopped {
@@ -130,7 +157,9 @@ impl Walk<'_> {
                 continue;
             };
             // Ignored names, `.git` above all, aren't even walked.
-            if self.spec.ignores(&name) {
+            // A file left by an adoption that stopped halfway isn't one of
+            // the package's either.
+            if self.spec.ignores(&name) || (name.starts_with('.') && name.ends_with(ADOPTING)) {
                 continue;
             }
             let kind = entry
@@ -149,11 +178,6 @@ impl Walk<'_> {
             } else if kind.is_dir() {
                 self.dir(&entry.path(), Some(&child), depth + 1)?;
             } else if kind.is_file() {
-                if self.listing.files.len() >= MAX_FILES {
-                    self.stopped = true;
-                    self.skip(child.as_str().to_owned(), SkipReason::TooMany);
-                    return Ok(());
-                }
                 self.listing.files.push(child);
             } else {
                 self.skip(child.as_str().to_owned(), SkipReason::Special);
@@ -204,6 +228,8 @@ impl PackageSource for RepoSource {
         let mut walk = Walk {
             spec,
             listing: Listing::default(),
+            read: 0,
+            limit: self.limit,
             stopped: false,
         };
         let source = match &spec.source {
@@ -224,10 +250,12 @@ impl PackageSource for RepoSource {
         match &spec.files {
             None => walk.dir(&source, None, 0)?,
             Some(named) => {
+                // An entry named twice is walked once.
+                let named: std::collections::BTreeSet<&RelPath> = named.iter().collect();
                 for file in named {
                     match find_exact(&source, file)? {
                         Found::Dir(path) => walk.dir(&path, Some(file), file.parts().count())?,
-                        Found::File => walk.listing.files.push(file.clone()),
+                        Found::File => walk.listing.files.push((*file).clone()),
                         Found::Link => {
                             walk.skip(file.as_str().to_owned(), SkipReason::SymlinkInRepo)
                         }
