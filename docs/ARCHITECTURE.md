@@ -408,6 +408,20 @@ homr                                 the TUI picker (Phase 4); prints help until
 
 Global: `--repo <path>` (else `repo` in `~/.config/homr/config.toml`, else `~/dotfiles`).
 
+- **Folders.** `config.toml` is in `$XDG_CONFIG_HOME/homr`, else `~/.config/homr`; `state.toml` in
+  `$XDG_STATE_HOME/homr`, else `~/.local/state/homr`. On macOS too, never `~/Library`. An XDG
+  variable that is empty or relative is ignored, as the spec says. `$HOME` must be set and absolute.
+- **`config.toml`.** One key for now, `repo`: an absolute path, or one starting with `~/`. A relative
+  one is refused (relative to what?), and so is an unknown key, a file past 64 KiB, or one that isn't
+  UTF-8. `--repo` may be relative: to the working directory.
+- **Exit status.** 0 when done; 1 on an error, or when a plan has conflicts (nothing changed, a dry
+  run included, so a script can ask "would this work?"); 2 for a command line homr can't read.
+- **Output.** Results to stdout, warnings and errors to stderr (`homr: warning: …`,
+  `homr: error: …`, one line with its causes, each said once). Paths below `$HOME` print as `~/…`.
+  Every line is filtered through `text::plain`, clap's messages included (they quote what was
+  typed). A parser's error says where (`line 2, column 1: unknown field`) instead of quoting the
+  file. The CLI is parsed with clap (derive; no colour or terminal detection).
+
 ## 9. Testing
 
 - Domain: the planner, manifest rules, `RemoteUrl`, the secret scanner, selection — pure unit tests.

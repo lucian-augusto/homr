@@ -17,6 +17,22 @@ pub fn plain(text: &str) -> String {
     visible(text).collect()
 }
 
+/// Where byte `offset` of `source` is, as people count: line and column,
+/// both from 1, the column in characters. For a parser's error, which
+/// gives a byte offset and would otherwise quote the input over several
+/// lines. An offset past the end, or inside a character, is taken as the
+/// nearest place before it.
+pub fn position(source: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(source.len());
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &source[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, column)
+}
+
 /// The characters of `text` that [`plain`] keeps, without allocating: for
 /// comparing untrusted text as it is printed.
 pub fn visible(text: &str) -> impl Iterator<Item = char> + '_ {
@@ -66,6 +82,19 @@ pub fn is_hidden(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn positions_count_lines_and_characters_from_one() {
+        let source = "a = 1\nbé = [\"x\"]\n";
+        assert_eq!(position(source, 0), (1, 1));
+        assert_eq!(position(source, 4), (1, 5));
+        // After `bé = ` on line 2: 5 characters, 6 bytes.
+        assert_eq!(position(source, 6 + 6), (2, 6));
+        // Inside `é`, or past the end: the nearest place before.
+        assert_eq!(position(source, 6 + 2), (2, 2));
+        assert_eq!(position(source, 999), (3, 1));
+    }
+
     use super::*;
 
     #[test]
