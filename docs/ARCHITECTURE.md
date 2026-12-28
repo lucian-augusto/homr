@@ -359,11 +359,14 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    100,000 entries read (of every kind: folders and links count, and so do the lookups of a
    package's `files` names, all from one budget; a folder looked in is read once per package) or depth 64 per package, and so does the scan of a target for links.
 6. *git can't be pointed elsewhere.*
-   - Remote URLs are a `RemoteUrl`: `https://`, `ssh://`, `user@host:path`, `file://` or an absolute
-     path. `http://` and `git://` (no encryption) are refused, as are transport helpers (`ext::…`,
-     anything with `::`, which can run commands), a leading `-`, and **credentials inside a URL**
-     (`https://user:token@…` would be stored in plain text in `.git/config` and printed): use a
-     credential helper.
+   - Remote URLs are a `RemoteUrl`: `https://`, `ssh://`, `user@host:path`, `file:///…` or an
+     absolute path. `http://` and `git://` (no encryption) are refused, as are transport helpers
+     (`ext::…`, `fd::…`: by git's own rule, scheme characters then `::`, so `ssh://[::1]/x` is fine),
+     a leading `-`, a user, host or scp path starting with `-` (ssh could take it for an option), and
+     **credentials inside a URL** (`https://user:token@…`, `user:pw@host:path`, or a `?`/`#` where a
+     token hides: they would be stored in plain text in `.git/config` and printed). Use a credential
+     helper, or ssh. No control or invisible characters; no space in a network address; at most
+     2,048 characters. A relative local path is refused: absolute only.
    - URLs and paths go after `--end-of-options`; `-c protocol.ext.allow=never` on every call.
    - git starts without the environment variables that redirect it (`GIT_DIR`, `GIT_WORK_TREE`,
      `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, …): every `GIT_*` except an
@@ -372,10 +375,13 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    - No submodules are fetched (`--no-recurse-submodules`).
    - Commit messages go on stdin (`--file=-`), never on the command line.
 7. *Secrets don't get pushed by accident.* Before `homr push` stages anything, each changed file is
-   checked by name (`id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`, `.env*`, `.netrc`,
-   `.git-credentials`, `hosts.yml` of gh, …) and its first 64 KiB by content (private-key headers,
-   GitHub, AWS, Slack, Anthropic and OpenAI token shapes). A finding stops the push and names the
-   file; `--allow-secret <path>` lets one through, by name.
+   checked by name, case aside (`id_rsa`, `id_ed25519` and the other SSH keys, `*.pem`, `*.key`,
+   `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `.env` and `.env.*` but not `.env.example`, `.sample`,
+   `.template` or `.dist`, `.netrc`, `.git-credentials`, `.pgpass`, `.htpasswd`, `.pypirc`,
+   `secring.*`, `gh/hosts.yml`, `aws/credentials`), and its first 64 KiB by content (private-key
+   headers; GitHub, AWS, Slack, Anthropic and OpenAI token shapes, each starting a word). A finding
+   stops the push and names the file; `--allow-secret <path>` lets one through, by its exact path.
+   The rules catch the common accident, not every secret.
 8. *Untrusted text is printed through `text::plain`*: control characters (escape sequences),
    bidi controls, zero-width and tag characters are dropped from file names, package names from the
    repository, and everything git prints. git's output is captured and filtered, never passed through;

@@ -54,7 +54,7 @@ Decisions:
   `zsh` linked; `homr link kitty --backup` moves the old config aside and links the repo's.
 
 ## Phase 2 — Git sync
-1. [ ] `sync` domain: `RemoteUrl` (https, ssh, scp-like, local; no `http://`, `git://`, `::`
+1. [x] `sync` domain: `RemoteUrl` (https, ssh, scp-like, local; no `http://`, `git://`, `::`
        transports or credentials in the URL), `CommitMessage`, `RepoStatus`, the secret scanner
        (names and content)
 2. [ ] ports `SyncRepository` (in), `GitRepository` (out); `SyncService` against fakes

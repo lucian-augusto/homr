@@ -1,0 +1,245 @@
+//! The repository as git sees it, and what that allows.
+
+use homr_kernel::text;
+
+/// The repository's state: its branch, how it stands against its upstream,
+/// and what changed. Branch and paths are kept as git gave them: print
+/// them through `text::plain` ([`RepoStatus::branch_display`],
+/// [`Change::display`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoStatus {
+    /// `None` when `HEAD` is detached.
+    pub branch: Option<String>,
+    /// `None` when the branch has no upstream.
+    pub upstream: Option<Upstream>,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    /// As git names it: `origin/main`.
+    pub name: String,
+    /// Commits here that the upstream lacks.
+    pub ahead: u32,
+    /// Commits there that this branch lacks.
+    pub behind: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// Below the repository, as git gave it.
+    pub path: String,
+    pub kind: ChangeKind,
+}
+
+impl Change {
+    pub fn display(&self) -> String {
+        text::plain(&self.path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    /// From this path, as git gave it.
+    Renamed {
+        from: String,
+    },
+    /// A file became a link, or the other way round.
+    TypeChanged,
+    Untracked,
+    /// A merge left it unresolved.
+    Conflicted,
+}
+
+/// Why `git pull --ff-only` can't go ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullBlocked {
+    /// `HEAD` isn't on a branch.
+    Detached,
+    /// The branch has no upstream to pull from.
+    NoUpstream,
+    /// Both sides have commits the other lacks: a fast-forward can't join
+    /// them, and homr never merges for you.
+    Diverged { ahead: u32, behind: u32 },
+    /// A merge was left unresolved.
+    Conflicted(usize),
+}
+
+impl PullBlocked {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Detached => "HEAD isn't on a branch: check one out first".into(),
+            Self::NoUpstream => {
+                "the branch has no upstream: push it once (homr push) or set one with git".into()
+            }
+            Self::Diverged { ahead, behind } => format!(
+                "this branch and its upstream have diverged ({} here, {} there): homr only \
+                 fast-forwards; merge or rebase with git, then refresh",
+                count(*ahead as usize, "commit"),
+                count(*behind as usize, "commit")
+            ),
+            Self::Conflicted(n) => format!(
+                "{} left from an unresolved merge: resolve them with git first",
+                count(*n, "file")
+            ),
+        }
+    }
+}
+
+/// `1 thing`, `2 things`.
+fn count(n: usize, thing: &str) -> String {
+    if n == 1 {
+        format!("1 {thing}")
+    } else {
+        format!("{n} {thing}s")
+    }
+}
+
+impl RepoStatus {
+    /// The branch for the terminal: `HEAD (detached)` when there is none.
+    pub fn branch_display(&self) -> String {
+        match &self.branch {
+            Some(branch) => text::plain(branch),
+            None => "HEAD (detached)".into(),
+        }
+    }
+
+    /// Nothing to commit.
+    pub fn is_clean(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// Whether a fast-forward pull can go ahead, and if not, why. Changes
+    /// not yet committed don't stop it: git refuses only if the pull would
+    /// overwrite them, and says which.
+    pub fn pull_blocked(&self) -> Option<PullBlocked> {
+        let conflicted = self
+            .changes
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Conflicted)
+            .count();
+        if conflicted > 0 {
+            return Some(PullBlocked::Conflicted(conflicted));
+        }
+        if self.branch.is_none() {
+            return Some(PullBlocked::Detached);
+        }
+        match &self.upstream {
+            None => Some(PullBlocked::NoUpstream),
+            Some(u) if u.ahead > 0 && u.behind > 0 => Some(PullBlocked::Diverged {
+                ahead: u.ahead,
+                behind: u.behind,
+            }),
+            Some(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(
+        branch: Option<&str>,
+        upstream: Option<(u32, u32)>,
+        changes: &[ChangeKind],
+    ) -> RepoStatus {
+        RepoStatus {
+            branch: branch.map(str::to_owned),
+            upstream: upstream.map(|(ahead, behind)| Upstream {
+                name: "origin/main".into(),
+                ahead,
+                behind,
+            }),
+            changes: changes
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| Change {
+                    path: format!("f{i}"),
+                    kind: kind.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn what_stops_a_fast_forward_pull() {
+        use ChangeKind::*;
+        let main = Some("main");
+        assert_eq!(status(main, Some((0, 0)), &[]).pull_blocked(), None);
+        assert_eq!(
+            status(main, Some((0, 3)), &[Modified]).pull_blocked(),
+            None,
+            "behind, with changes"
+        );
+        assert_eq!(
+            status(main, Some((2, 0)), &[]).pull_blocked(),
+            None,
+            "ahead: nothing to pull"
+        );
+        assert_eq!(
+            status(main, Some((2, 3)), &[]).pull_blocked(),
+            Some(PullBlocked::Diverged {
+                ahead: 2,
+                behind: 3
+            })
+        );
+        assert_eq!(
+            status(main, None, &[]).pull_blocked(),
+            Some(PullBlocked::NoUpstream)
+        );
+        assert_eq!(
+            status(None, Some((0, 1)), &[]).pull_blocked(),
+            Some(PullBlocked::Detached)
+        );
+        assert_eq!(
+            status(main, Some((0, 1)), &[Conflicted, Modified, Conflicted]).pull_blocked(),
+            Some(PullBlocked::Conflicted(2)),
+            "a conflict first, whatever else"
+        );
+    }
+
+    #[test]
+    fn names_from_git_print_filtered() {
+        let mut s = status(Some("ma\u{1b}[2Jin"), None, &[ChangeKind::Untracked]);
+        s.changes[0].path = "a\u{202e}b".into();
+        assert_eq!(s.branch_display(), "ma[2Jin");
+        assert_eq!(s.changes[0].display(), "ab");
+        assert!(!s.is_clean());
+        s.branch = None;
+        assert_eq!(s.branch_display(), "HEAD (detached)");
+        assert!(RepoStatus::default().is_clean());
+    }
+
+    #[test]
+    fn every_block_says_what_to_do() {
+        for blocked in [
+            PullBlocked::Detached,
+            PullBlocked::NoUpstream,
+            PullBlocked::Diverged {
+                ahead: 1,
+                behind: 2,
+            },
+            PullBlocked::Conflicted(3),
+        ] {
+            let text = blocked.describe();
+            assert!(text.contains(':'), "{text}");
+        }
+        assert!(
+            PullBlocked::Diverged {
+                ahead: 1,
+                behind: 2
+            }
+            .describe()
+            .contains("(1 commit here, 2 commits there)")
+        );
+        assert!(
+            PullBlocked::Conflicted(1)
+                .describe()
+                .starts_with("1 file left")
+        );
+    }
+}
