@@ -16,8 +16,9 @@ What this machine has linked is kept in ~/.local/state/homr/state.toml
 ($XDG_STATE_HOME/homr if set), never in the repository.
 
 Exit status: 0 when done; 1 on an error, or when a plan has conflicts
-(then nothing changed); 2 for a command line homr can't read. A report
-that can't be printed (homr list | head -1) doesn't change it.";
+(then nothing changed); 2 for a command line homr can't read. A closed
+pipe (homr list | head -1) doesn't change it; any other failure to print
+is 1 for list, status and profiles, whose report is their result.";
 
 #[derive(Debug, Parser)]
 #[command(
