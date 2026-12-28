@@ -41,10 +41,15 @@ where
     match commands::run(&command, cli.repo.as_deref(), env, out, err) {
         Ok(code) => code,
         Err(e) => {
-            let _ = writeln!(err, "homr: error: {}", output::lines(&causes(&e)));
+            let _ = writeln!(err, "{}", error_line(&e));
             EXIT_FAILED
         }
     }
+}
+
+/// `homr: error: …`, on one line whatever the causes hold, filtered.
+fn error_line(e: &anyhow::Error) -> String {
+    format!("homr: error: {}", output::one_line(&causes(e)))
 }
 
 /// The error and its causes, on one line. A cause the line already holds
@@ -78,5 +83,18 @@ fn usage(e: &clap::Error, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             let _ = write!(err, "{text}");
             EXIT_USAGE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every error homr raises today is filtered where it is made; this
+    /// filter is the last line of defence, for one that isn't.
+    #[test]
+    fn an_error_line_is_one_filtered_line() {
+        let e = anyhow::anyhow!("inner\x1b[2J\nsecond\u{202e} line").context("outer");
+        assert_eq!(error_line(&e), "homr: error: outer: inner[2J second line");
     }
 }

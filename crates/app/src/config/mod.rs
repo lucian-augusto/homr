@@ -125,7 +125,8 @@ fn expand(text: &str, home: &Path) -> anyhow::Result<PathBuf> {
         return Ok(home.to_path_buf());
     }
     if let Some(rest) = text.strip_prefix("~/") {
-        return Ok(home.join(rest));
+        // `~//x` is still below `~`: joining an absolute `/x` would leave it.
+        return Ok(home.join(rest.trim_start_matches('/')));
     }
     let path = Path::new(text);
     if !path.is_absolute() {
@@ -144,13 +145,15 @@ fn read_capped(path: &Path) -> anyhow::Result<Option<String>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", show(path))),
     };
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_CONFIG + 1)
-        .read_to_string(&mut text)
-        .with_context(|| format!("reading {} (it must be UTF-8)", show(path)))?;
-    if text.len() as u64 > MAX_CONFIG {
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", show(path)))?;
+    if bytes.len() as u64 > MAX_CONFIG {
         bail!("{} is larger than {} KiB", show(path), MAX_CONFIG / 1024);
     }
+    let text =
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{} isn't UTF-8 text", show(path)))?;
     Ok(Some(text))
 }
 
