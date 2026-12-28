@@ -3,10 +3,9 @@
 //! environment: real exit codes, real stdout and stderr, a real pipe.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 struct Home {
     _tmp: tempfile::TempDir,
@@ -178,6 +177,7 @@ fn exit_codes_and_where_each_line_goes() {
         );
     }
     let ran = h.run(&["--version"]);
+    assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""));
     assert_eq!(ran.out, concat!("homr ", env!("CARGO_PKG_VERSION"), "\n"));
 }
 
@@ -211,32 +211,46 @@ fn the_config_file_names_the_repository() {
     assert!(ran.out.contains("kitty"), "{}", ran.out);
 }
 
-/// A reader that goes away (`homr list | head -1`): homr stops quietly,
-/// with its own exit code, and doesn't panic.
+/// Run with stdout a pipe whose reader is already gone: every write to it
+/// fails, so a closed pipe is certain (`homr … | head -1`, when `head` has
+/// left).
+fn with_closed_stdout(h: &Home, args: &[&str]) -> Ran {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Ran::from(h.homr(args).stdout(writer).output().unwrap())
+}
+
+/// A reader that goes away: homr stops quietly, with its own exit code,
+/// and doesn't panic. Warnings still reach stderr.
 #[test]
 fn a_closed_pipe_stops_quietly() {
     let h = Home::new();
-    // More than a pipe holds (64 KiB on Linux and macOS), so homr is still
-    // writing when the reader goes.
-    for i in 0..1200 {
-        h.write(
-            &format!("home/dotfiles/package-with-a-long-name-{i:04}/f"),
-            "",
-        );
-    }
-    let mut child = h
-        .homr(&["list"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut first = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut first)
-        .unwrap();
-    // The reader is dropped here: the pipe is closed.
-    let ran = Ran::from(child.wait_with_output().unwrap());
-    assert!(first.contains("kitty"), "{first}");
+    h.write("home/dotfiles/bad name/x", "");
+    let ran = with_closed_stdout(&h, &["list"]);
     assert_eq!(ran.code, Some(0), "{ran:?}");
-    assert_eq!(ran.err, "", "quiet");
+    assert!(
+        ran.err
+            .starts_with("homr: warning: bad name/ is not a package"),
+        "only the warning: {}",
+        ran.err
+    );
+    assert_eq!(ran.err.lines().count(), 1, "{}", ran.err);
+}
+
+/// Review of #16 (note): `link` with stdout closed still makes its links
+/// and exits 0; a conflict still exits 1 and changes nothing.
+#[test]
+fn link_with_a_closed_pipe_keeps_its_result() {
+    let h = Home::new();
+    let ran = with_closed_stdout(&h, &["link", "kitty"]);
+    assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""), "{ran:?}");
+    assert!(
+        fs::read_link(h.at(".config/kitty/kitty.conf")).is_ok(),
+        "linked"
+    );
+
+    h.write("home/.zshrc", "mine");
+    let ran = with_closed_stdout(&h, &["link", "zsh"]);
+    assert_eq!((ran.code, ran.err.as_str()), (Some(1), ""), "{ran:?}");
+    assert_eq!(fs::read_to_string(h.at(".zshrc")).unwrap(), "mine");
 }
