@@ -17,6 +17,12 @@ pub fn lines(text: &str) -> String {
     out.join("\n")
 }
 
+/// Text on one line, filtered: line breaks become spaces, then everything
+/// [`text::plain`] drops goes. For a message promised to be one line.
+pub fn one_line(text: &str) -> String {
+    text.lines().map(text::plain).collect::<Vec<_>>().join(" ")
+}
+
 /// `path` for the terminal: `~/…` below `home`, filtered.
 pub fn path(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
@@ -43,6 +49,11 @@ mod tests {
     fn every_line_is_filtered_and_kept_apart() {
         assert_eq!(lines("a\x1b[2J\nb\u{202e}c\n"), "a[2J\nbc\n");
         assert_eq!(lines("one"), "one");
+    }
+
+    #[test]
+    fn one_line_is_one_line() {
+        assert_eq!(one_line("a\x1b[2J\nb\u{202e}c\n"), "a[2J bc");
     }
 
     #[test]

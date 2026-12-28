@@ -320,3 +320,127 @@ fn help_version_and_usage() {
         ran.err
     );
 }
+
+// --- Review of #15 ---------------------------------------------------------------
+
+/// Finding 1: whatever a value holds, no line reaches the terminal with an
+/// escape or a bidi control: a folder name, a target, a warning.
+#[test]
+fn nothing_reaches_the_terminal_unfiltered() {
+    let h = Home::new();
+    h.write("dotfiles/evil\u{1b}[2J\u{202e}/x", "");
+    h.write(
+        "dotfiles/homr.toml",
+        "[packages.kitty]\ntarget = \"~/.config/\\u001b[2Jk\\u202Ey\"\n\n\
+         [profiles.work]\npackages = [\"kitty\"]\n",
+    );
+    let clean = |text: &str| {
+        !text
+            .chars()
+            .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}')
+    };
+    for args in [
+        &["list"][..],
+        &["status"],
+        &["profiles"],
+        &["link", "kitty", "--dry-run"],
+    ] {
+        let ran = h.run(args);
+        assert_eq!(ran.code, EXIT_OK, "{args:?}: {ran:?}");
+        assert!(clean(&ran.out) && clean(&ran.err), "{args:?}: {ran:?}");
+    }
+    let ran = h.run(&["list"]);
+    assert!(ran.out.contains("~/.config/[2Jky"), "{}", ran.out);
+    assert!(
+        ran.err.contains("homr: warning: evil[2J/ is not a package"),
+        "{}",
+        ran.err
+    );
+}
+
+/// A writer that always fails, as a closed pipe or a full disk does.
+struct Failing(std::io::ErrorKind);
+
+impl std::io::Write for Failing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.0.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Finding 2: a report that can't be printed doesn't turn a done command
+/// into a failed one. A closed pipe stops quietly; another error is said.
+#[test]
+fn a_report_that_cannot_be_printed_keeps_the_exit_code() {
+    let h = Home::new();
+    let run = |kind, args: &[&str]| {
+        let mut err = Vec::new();
+        let code = homr::run(
+            std::iter::once("homr").chain(args.iter().copied()),
+            &h.env(),
+            &mut Failing(kind),
+            &mut err,
+        );
+        (code, String::from_utf8(err).unwrap())
+    };
+    let (code, err) = run(std::io::ErrorKind::BrokenPipe, &["link", "kitty"]);
+    assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+    assert!(
+        h.link_of(".config/kitty/kitty.conf").is_some(),
+        "the link was made"
+    );
+
+    let (code, err) = run(std::io::ErrorKind::StorageFull, &["link", "zsh"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(
+        err.starts_with("homr: the command finished, but its report couldn't be printed"),
+        "{err}"
+    );
+    assert!(h.link_of(".zshrc").is_some());
+
+    // A refused plan keeps its own code too.
+    h.write("dotfiles/kitty/other.conf", "");
+    h.write(".config/kitty/other.conf", "mine");
+    let (code, _) = run(std::io::ErrorKind::BrokenPipe, &["link", "kitty"]);
+    assert_eq!(code, EXIT_FAILED);
+}
+
+/// Finding 6: adopting in a dry run says so, and changes neither file.
+#[test]
+fn adopt_in_a_dry_run_changes_nothing() {
+    let h = Home::new();
+    h.write(".config/kitty/kitty.conf", "my kitty");
+    let ran = h.run(&["link", "kitty", "--adopt", "--dry-run"]);
+    assert_eq!(ran.code, EXIT_OK, "{ran:?}");
+    assert!(ran.out.contains("Would link 1 file:"), "{}", ran.out);
+    assert!(
+        ran.out
+            .contains("(would adopt: your file would replace the package's copy)"),
+        "{}",
+        ran.out
+    );
+    assert_eq!(
+        fs::read_to_string(h.at(".config/kitty/kitty.conf")).unwrap(),
+        "my kitty"
+    );
+    assert_eq!(
+        fs::read_to_string(h.at("dotfiles/kitty/kitty.conf")).unwrap(),
+        "font_size 12"
+    );
+}
+
+/// Note: a relative `--repo` with `..` links to the repository's real path.
+#[test]
+fn a_relative_repo_with_dots_links_to_the_real_path() {
+    let h = Home::new();
+    let mut env = h.env();
+    env.cwd = Some(h.at("dotfiles/zsh"));
+    let ran = h.run_in(&env, &["--repo", "../../dotfiles", "link", "kitty"]);
+    assert_eq!(ran.code, EXIT_OK, "{ran:?}");
+    assert_eq!(
+        h.link_of(".config/kitty/kitty.conf").unwrap(),
+        h.at("dotfiles/kitty/kitty.conf")
+    );
+}

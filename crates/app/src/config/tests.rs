@@ -70,6 +70,11 @@ fn the_repository_is_the_flag_then_the_config_then_dotfiles() {
         Path::new("/home/u/code/dots")
     );
     assert_eq!(repo(Some("repo = \"~\"")).unwrap(), Path::new("/home/u"));
+    // Review of #15, finding 3: `~//` is still below `~`.
+    assert_eq!(
+        repo(Some("repo = \"~//code/dots\"")).unwrap(),
+        Path::new("/home/u/code/dots")
+    );
     assert_eq!(
         repo(Some("repo = \"/srv/dots\"")).unwrap(),
         Path::new("/srv/dots")
@@ -122,7 +127,25 @@ fn the_file_is_read_with_care() {
     );
     std::fs::write(&file, b"repo = \"\xff\"").unwrap();
     let m = format!("{:#}", Config::load(&e).unwrap_err());
-    assert!(m.contains("UTF-8"), "{m}");
+    assert!(m.contains("isn't UTF-8"), "{m}");
+    // Review of #15, finding 4: too large is said as such, even when the
+    // limit falls inside a character; a folder isn't blamed on UTF-8.
+    let mut big = b"# ".to_vec();
+    while big.len() < 64 * 1024 - 1 {
+        big.push(b'x');
+    }
+    big.extend("ééé".as_bytes());
+    std::fs::write(&file, &big).unwrap();
+    let m = format!("{:#}", Config::load(&e).unwrap_err());
+    assert!(
+        m.contains("larger than 64 KiB") && !m.contains("UTF-8"),
+        "{m}"
+    );
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let m = format!("{:#}", Config::load(&e).unwrap_err());
+    assert!(m.contains("config.toml") && !m.contains("UTF-8"), "{m}");
+    std::fs::remove_dir(&file).unwrap();
     // A mistake names the file.
     std::fs::write(&file, "nope = 1").unwrap();
     let m = format!("{:#}", Config::load(&e).unwrap_err());
