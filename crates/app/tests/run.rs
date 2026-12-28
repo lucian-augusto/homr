@@ -98,7 +98,8 @@ fn link_then_list_then_unlink() {
     assert!(ran.out.contains("* kitty  linked"), "{}", ran.out);
     assert!(ran.out.contains("  zsh    not linked"), "{}", ran.out);
     assert!(
-        ran.out.ends_with("* selected on this machine\n"),
+        // Review of #15 round 2, finding 1: the legend stands apart.
+        ran.out.ends_with("\n\n* selected on this machine\n"),
         "{}",
         ran.out
     );
@@ -442,5 +443,39 @@ fn a_relative_repo_with_dots_links_to_the_real_path() {
     assert_eq!(
         h.link_of(".config/kitty/kitty.conf").unwrap(),
         h.at("dotfiles/kitty/kitty.conf")
+    );
+}
+
+/// Round 2, findings 2 and 3: a read-only command whose report is cut short
+/// (but not by a closed pipe) fails, as its report is its result; warnings
+/// still reach stderr after stdout fails.
+#[test]
+fn a_read_only_report_cut_short_fails_and_warnings_still_go_out() {
+    let h = Home::new();
+    h.write("dotfiles/bad name/x", "");
+    let run = |kind, args: &[&str]| {
+        let mut err = Vec::new();
+        let code = homr::run(
+            std::iter::once("homr").chain(args.iter().copied()),
+            &h.env(),
+            &mut Failing(kind),
+            &mut err,
+        );
+        (code, String::from_utf8(err).unwrap())
+    };
+    for args in [&["list"][..], &["status"], &["profiles"]] {
+        let (code, err) = run(std::io::ErrorKind::StorageFull, args);
+        assert_eq!(code, EXIT_FAILED, "{args:?}");
+        assert!(
+            err.contains("homr: error: the report couldn't be printed"),
+            "{args:?}: {err}"
+        );
+        let (code, _) = run(std::io::ErrorKind::BrokenPipe, args);
+        assert_eq!(code, EXIT_OK, "{args:?}: a closed pipe is no failure");
+    }
+    let (_, err) = run(std::io::ErrorKind::BrokenPipe, &["list"]);
+    assert!(
+        err.contains("homr: warning: bad name/ is not a package"),
+        "{err}"
     );
 }

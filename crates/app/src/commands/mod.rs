@@ -12,7 +12,7 @@ use homr_packages::domain::Warning;
 
 use crate::cli::Command;
 use crate::config::{self, Env};
-use crate::{bootstrap, output};
+use crate::{EXIT_FAILED, bootstrap, output};
 
 pub fn run(
     command: &Command,
@@ -28,6 +28,7 @@ pub fn run(
         err,
         home: &services.home,
         failed: None,
+        err_failed: false,
     };
     let code = match command {
         Command::List => browse::list(&services, &mut io),
@@ -53,10 +54,24 @@ pub fn run(
             &mut io,
         ),
     }?;
+    // For these the report is the whole result; the others changed `$HOME`
+    // whatever became of their report.
+    let read_only = matches!(
+        command,
+        Command::List | Command::Status { .. } | Command::Profiles
+    );
     match io.failed.take() {
-        None => {}
+        None => Ok(code),
         // The reader went away (`homr list | head -1`): stop quietly.
-        Some(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Some(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(code),
+        Some(e) if read_only => {
+            let _ = writeln!(
+                io.err,
+                "homr: error: the report couldn't be printed: {}",
+                text::plain(&e.to_string())
+            );
+            Ok(EXIT_FAILED)
+        }
         // The command did what it did; only its report is lost.
         Some(e) => {
             let _ = writeln!(
@@ -64,22 +79,25 @@ pub fn run(
                 "homr: the command finished, but its report couldn't be printed: {}",
                 text::plain(&e.to_string())
             );
+            Ok(code)
         }
     }
-    Ok(code)
 }
 
 /// Where a command prints, and `$HOME` for its paths. Every line goes
 /// through `text::plain` here, whatever it holds, so no value reaches the
 /// terminal unfiltered by construction. Printing never fails a command:
-/// the first write error is kept, and nothing more is written, so a
-/// command that changed `$HOME` still reports its own exit code.
+/// the first write error on `out` is kept, and nothing more is written
+/// there, so a command that changed `$HOME` still reports its own exit
+/// code. `err` is tracked apart: warnings still go out after `out` closes.
 pub(crate) struct Io<'a> {
     out: &'a mut dyn Write,
     err: &'a mut dyn Write,
     home: &'a Path,
-    /// The first write that failed, to `out` or `err`.
+    /// The first write to `out` that failed.
     pub(crate) failed: Option<io::Error>,
+    /// A write to `err` failed: nothing more is tried there.
+    err_failed: bool,
 }
 
 /// `say!(io, "…", args)`: one line to `out`, formatted, then filtered.
@@ -110,15 +128,13 @@ impl Io<'_> {
     }
 
     fn write(&mut self, to_err: bool, line: &str) {
-        if self.failed.is_some() {
-            return;
-        }
-        let to = if to_err {
-            &mut *self.err
-        } else {
-            &mut *self.out
-        };
-        if let Err(e) = writeln!(to, "{line}") {
+        if to_err {
+            if !self.err_failed && writeln!(self.err, "{line}").is_err() {
+                self.err_failed = true;
+            }
+        } else if self.failed.is_none()
+            && let Err(e) = writeln!(self.out, "{line}")
+        {
             self.failed = Some(e);
         }
     }
@@ -138,6 +154,7 @@ mod tests {
             err: &mut err,
             home: Path::new("/home/u"),
             failed: None,
+            err_failed: false,
         };
         say!(io, "a\x1b[2J{}", "b\u{202e}c\nd");
         io.warnings(&[Warning::ScanIncomplete {

@@ -416,9 +416,11 @@ Global: `--repo <path>` (else `repo` in `~/.config/homr/config.toml`, else `~/do
   UTF-8. `--repo` may be relative: to the working directory.
 - **Exit status.** 0 when done; 1 on an error, or when a plan has conflicts (then nothing changed, a
   dry run included, so a script can ask "would this work?"); 2 for a command line homr can't read.
-  An error can come after a change (`PartlyApplied` says how far it got). A report that can't be
-  printed doesn't change the code: a closed pipe (`homr list | head -1`) stops it quietly, any other
-  write error is said on stderr.
+  An error can come after a change (`PartlyApplied` says how far it got). A closed pipe (`homr list |
+  head -1`) stops a report quietly and keeps the code. Any other failure to print is said on stderr:
+  `list`, `status` and `profiles` then exit 1, since their report is their result; `link`, `unlink`
+  and `apply` keep their code, since their changes were made. Warnings still reach stderr after
+  stdout fails.
 - **Output.** Results to stdout, warnings and errors to stderr (`homr: warning: …`,
   `homr: error: …`, one line with its causes, each said once). Paths below `$HOME` print as `~/…`.
   Every line is filtered through `text::plain` in one place, whatever it holds, clap's messages

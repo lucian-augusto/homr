@@ -34,7 +34,8 @@ pub fn list(services: &Services, io: &mut Io) -> anyhow::Result<u8> {
         );
     }
     if overview.packages.iter().any(|p| p.active) {
-        say!(io, "\n* selected on this machine");
+        io.line("");
+        say!(io, "* selected on this machine");
     }
     io.warnings(&overview.warnings);
     Ok(EXIT_OK)
