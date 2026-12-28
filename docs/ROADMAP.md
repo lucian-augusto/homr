@@ -40,7 +40,7 @@ One pull request: the `ci` check is required on `main`, so CI arrives with the f
 5. [x] app: config (`~/.config/<name>/config.toml`: where the repository is), composition root, CLI
        (`list`, `status`, `link`, `unlink`, `apply`, `profiles`; `--dry-run`, `--backup`, `--adopt`,
        `--repo`), output filtered through `text::plain`
-6. [ ] app tests: the binary against a temporary `$HOME` and repository
+6. [x] app tests: the binary against a temporary `$HOME` and repository (exit codes, stdout and stderr, a closed pipe, the demo below)
 
 Decisions:
 - One link per file, never per directory (no stow folding).
