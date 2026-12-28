@@ -62,7 +62,7 @@ fn home_must_be_set_and_absolute() {
 #[test]
 fn the_repository_is_the_flag_then_the_config_then_dotfiles() {
     let e = env("/home/u");
-    let repo = |text: Option<&str>| Config::parse(text, &e).map(|c| c.repo);
+    let repo = |text: Option<&str>| Config::parse(text, e.home().unwrap()).map(|c| c.repo);
     assert_eq!(repo(None).unwrap(), Path::new("/home/u/dotfiles"));
     assert_eq!(repo(Some("")).unwrap(), Path::new("/home/u/dotfiles"));
     assert_eq!(
@@ -94,7 +94,12 @@ fn the_repository_is_the_flag_then_the_config_then_dotfiles() {
 #[test]
 fn a_bad_config_is_refused_on_one_line_and_filtered() {
     let e = env("/home/u");
-    let message = |text: &str| format!("{:#}", Config::parse(Some(text), &e).unwrap_err());
+    let message = |text: &str| {
+        format!(
+            "{:#}",
+            Config::parse(Some(text), e.home().unwrap()).unwrap_err()
+        )
+    };
     for (text, expected) in [
         ("rpeo = \"~/x\"", "line 1, column 1: unknown field"),
         ("repo = \"dots\"", "absolute path or start with ~/"),

@@ -90,13 +90,15 @@ pub struct Config {
 
 impl Config {
     pub fn load(env: &Env) -> anyhow::Result<Self> {
+        // Before the file: a missing `$HOME` is no fault of the file's.
+        let home = env.home()?;
         let path = env.config_file()?;
         let text = read_capped(&path)?;
-        Self::parse(text.as_deref(), env).with_context(|| show(&path))
+        Self::parse(text.as_deref(), home).with_context(|| show(&path))
     }
 
     /// From the file's text (`None`: there is no file).
-    pub fn parse(text: Option<&str>, env: &Env) -> anyhow::Result<Self> {
+    pub fn parse(text: Option<&str>, home: &Path) -> anyhow::Result<Self> {
         let file: ConfigFile = match text {
             Some(text) => toml::from_str(text).map_err(|e: toml::de::Error| {
                 let message = homr_kernel::text::plain(e.message());
@@ -111,8 +113,8 @@ impl Config {
             None => ConfigFile::default(),
         };
         let repo = match file.repo {
-            Some(repo) => expand(&repo, env.home()?)?,
-            None => env.home()?.join("dotfiles"),
+            Some(repo) => expand(&repo, home)?,
+            None => home.join("dotfiles"),
         };
         Ok(Self { repo })
     }
