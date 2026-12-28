@@ -37,7 +37,7 @@ One pull request: the `ci` check is required on `main`, so CI arrives with the f
        links (100,000 files, depth 64), `Observed` per path (hops one part at a time, unreadable
        reported), `symlink(2)` and renames with no overwrite, backups next to the target, adoption
        (rename, copy + remove across file systems), state file (0700 folder, locked)
-5. [ ] app: config (`~/.config/<name>/config.toml`: where the repository is), composition root, CLI
+5. [x] app: config (`~/.config/<name>/config.toml`: where the repository is), composition root, CLI
        (`list`, `status`, `link`, `unlink`, `apply`, `profiles`; `--dry-run`, `--backup`, `--adopt`,
        `--repo`), output filtered through `text::plain`
 6. [ ] app tests: the binary against a temporary `$HOME` and repository
