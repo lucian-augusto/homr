@@ -361,12 +361,17 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
 6. *git can't be pointed elsewhere.*
    - Remote URLs are a `RemoteUrl`: `https://`, `ssh://`, `user@host:path`, `file:///…` or an
      absolute path. `http://` and `git://` (no encryption) are refused, as are transport helpers
-     (`ext::…`, `fd::…`: by git's own rule, scheme characters then `::`, so `ssh://[::1]/x` is fine),
+     (`ext::…`, `fd::…`, `1x::…`: by git's own rule, scheme characters then `::`, so `ssh://[::1]/x`
+     is fine),
      a leading `-`, a user, host or scp path starting with `-` (ssh could take it for an option), and
      **credentials inside a URL** (`https://user:token@…`, `user:pw@host:path`, or a `?`/`#` where a
      token hides: they would be stored in plain text in `.git/config` and printed). Use a credential
-     helper, or ssh. No control or invisible characters; no space in a network address; at most
-     2,048 characters. A relative local path is refused: absolute only.
+     helper, or ssh. A token's shape anywhere in the URL (as the user name, say) counts as
+     credentials. No control or invisible characters; no space in a network address; at most
+     2,048 characters. A relative local path is refused: absolute only. A scheme is kept in
+     lowercase, the only case git reads (`SSH://` would send it looking for a `remote-SSH` helper).
+     A refused URL is shown redacted, whatever the reason: the part before the host's `@` and any
+     `?`/`#` part become `***`, and if a token's shape is still left, the URL isn't shown at all.
    - URLs and paths go after `--end-of-options`; `-c protocol.ext.allow=never` on every call.
    - git starts without the environment variables that redirect it (`GIT_DIR`, `GIT_WORK_TREE`,
      `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, …): every `GIT_*` except an

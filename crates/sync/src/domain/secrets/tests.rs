@@ -116,6 +116,10 @@ fn what_only_looks_close() {
     let cases = [
         "-----BEGIN PUBLIC KEY-----".to_owned(),
         "-----BEGIN CERTIFICATE-----".to_owned(),
+        // Only the label counts, not what follows it.
+        "-----BEGIN PUBLIC KEY----- (pair of a PRIVATE KEY)".to_owned(),
+        // A label is at most 80 bytes: this is prose, not a header.
+        format!("-----BEGIN {} PRIVATE KEY-----", rep('x', 100)),
         "ssh-ed25519 AAAAC3Nza me@host".to_owned(),
         of("ghp", &of("_", &rep('a', 20))),
         format!("x{}", of("ghp", &of("_", &rep('a', 36)))),
@@ -181,4 +185,30 @@ fn a_finding_prints_filtered_and_says_why() {
     ] {
         assert!(kind.describe().starts_with("it holds"), "{kind:?}");
     }
+}
+
+/// Review of #18, finding 3: a key stored on one line (a JSON value with
+/// escaped `\n`, a quoted shell or YAML string) is still a private key; a
+/// public key on one line isn't.
+#[test]
+fn a_key_on_one_line_is_found() {
+    let body = rep('M', 1600);
+    let json = format!(
+        "{{\"type\": \"service_account\", \"private_key\": \"-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----\\n\"}}"
+    );
+    assert_eq!(
+        scan_content(json.as_bytes()),
+        Some(SecretKind::PrivateKey),
+        "json"
+    );
+    let shell =
+        format!("KEY='-----BEGIN RSA PRIVATE KEY----- {body} -----END RSA PRIVATE KEY-----'");
+    assert_eq!(
+        scan_content(shell.as_bytes()),
+        Some(SecretKind::PrivateKey),
+        "shell"
+    );
+    let public =
+        format!("\"key\": \"-----BEGIN PUBLIC KEY-----\\n{body}\\n-----END PUBLIC KEY-----\"");
+    assert_eq!(scan_content(public.as_bytes()), None, "public");
 }

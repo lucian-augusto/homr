@@ -46,10 +46,13 @@ pub struct RemoteUrl {
 impl RemoteUrl {
     pub fn new(url: &str) -> Result<Self, SyncError> {
         let kind = check(url).map_err(|reason| SyncError::remote(url, reason))?;
-        Ok(Self {
-            url: url.to_owned(),
-            kind,
-        })
+        // git reads schemes in lowercase only (`SSH://` sends it looking
+        // for a `remote-SSH` helper): kept as git understands it.
+        let url = match url.split_once("://") {
+            Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+            None => url.to_owned(),
+        };
+        Ok(Self { url, kind })
     }
 
     pub fn as_str(&self) -> &str {
@@ -81,6 +84,10 @@ fn check(url: &str) -> Result<RemoteKind, &'static str> {
     if url.starts_with('-') {
         return Err("it starts with '-', which git could take for an option");
     }
+    // A token anywhere (as the user name, in the path) is a credential.
+    if super::scan_content(url.as_bytes()).is_some() {
+        return Err(CREDENTIALS);
+    }
     if names_a_helper(url) {
         return Err("it names a transport helper (<transport>::…), which can run commands");
     }
@@ -97,19 +104,14 @@ fn check(url: &str) -> Result<RemoteKind, &'static str> {
     }
 }
 
-/// git's own rule (`transport.c`): a leading run of scheme characters, a
-/// letter first, then `::`. So `ext::…`, `fd::…` and `https::…` are
-/// helpers, and `ssh://[::1]/x` isn't.
+/// git's own rule (`transport.c`): a leading run of scheme characters (a
+/// letter or digit first, then also `+`, `.` and `-`), then `::`. So
+/// `ext::…`, `fd::…`, `https::…` and `1x::…` are helpers, and
+/// `ssh://[::1]/x` isn't.
 fn names_a_helper(url: &str) -> bool {
     let scheme = url
         .char_indices()
-        .take_while(|&(i, c)| {
-            if i == 0 {
-                c.is_ascii_alphabetic()
-            } else {
-                c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')
-            }
-        })
+        .take_while(|&(i, c)| c.is_ascii_alphanumeric() || (i > 0 && matches!(c, '+' | '.' | '-')))
         .count();
     scheme > 0 && url[scheme..].starts_with("::")
 }

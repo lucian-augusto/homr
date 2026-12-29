@@ -25,6 +25,13 @@ pub struct Upstream {
     pub behind: u32,
 }
 
+impl Upstream {
+    /// The upstream's name for the terminal.
+    pub fn display(&self) -> String {
+        text::plain(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     /// Below the repository, as git gave it.
@@ -35,6 +42,14 @@ pub struct Change {
 impl Change {
     pub fn display(&self) -> String {
         text::plain(&self.path)
+    }
+
+    /// For a rename, the old path for the terminal.
+    pub fn renamed_from_display(&self) -> Option<String> {
+        match &self.kind {
+            ChangeKind::Renamed { from } => Some(text::plain(from)),
+            _ => None,
+        }
     }
 }
 
@@ -204,10 +219,24 @@ mod tests {
 
     #[test]
     fn names_from_git_print_filtered() {
-        let mut s = status(Some("ma\u{1b}[2Jin"), None, &[ChangeKind::Untracked]);
+        let mut s = status(
+            Some("ma\u{1b}[2Jin"),
+            Some((0, 0)),
+            &[ChangeKind::Untracked],
+        );
         s.changes[0].path = "a\u{202e}b".into();
         assert_eq!(s.branch_display(), "ma[2Jin");
         assert_eq!(s.changes[0].display(), "ab");
+        assert_eq!(s.changes[0].renamed_from_display(), None);
+        s.upstream.as_mut().unwrap().name = "origin/\u{1b}]0;x".into();
+        assert_eq!(s.upstream.as_ref().unwrap().display(), "origin/]0;x");
+        s.changes[0].kind = ChangeKind::Renamed {
+            from: "old\u{200b}name".into(),
+        };
+        assert_eq!(
+            s.changes[0].renamed_from_display().as_deref(),
+            Some("oldname")
+        );
         assert!(!s.is_clean());
         s.branch = None;
         assert_eq!(s.branch_display(), "HEAD (detached)");

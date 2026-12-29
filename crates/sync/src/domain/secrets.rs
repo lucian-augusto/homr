@@ -251,19 +251,23 @@ fn matches(t: &Token, rest: &[u8]) -> bool {
     if t.exact { run == t.min } else { run >= t.min }
 }
 
-/// `-----BEGIN … PRIVATE KEY-----` on one line (RSA, EC, OpenSSH, PKCS#8,
-/// encrypted or not, PGP's `PRIVATE KEY BLOCK`).
+/// `-----BEGIN <label>-----` with `PRIVATE KEY` in its label (RSA, EC,
+/// OpenSSH, PKCS#8, encrypted or not, PGP's `PRIVATE KEY BLOCK`). Only the
+/// label is read, up to its closing `-----` within 80 bytes: so a key kept
+/// on one line (a JSON value with escaped `\n`, a quoted string) is found.
 fn has_private_key(content: &[u8]) -> bool {
     const BEGIN: &[u8] = b"-----BEGIN ";
+    const END: &[u8] = b"-----";
     const PRIVATE: &[u8] = b"PRIVATE KEY";
     content.windows(BEGIN.len()).enumerate().any(|(at, w)| {
-        w == BEGIN && {
-            let line = content[at + BEGIN.len()..]
-                .split(|&b| b == b'\n')
-                .next()
-                .unwrap_or_default();
-            line.len() <= 80 && line.windows(PRIVATE.len()).any(|w| w == PRIVATE)
+        if w != BEGIN {
+            return false;
         }
+        let after = &content[at + BEGIN.len()..];
+        let near = &after[..after.len().min(80)];
+        near.windows(END.len())
+            .position(|w| w == END)
+            .is_some_and(|end| near[..end].windows(PRIVATE.len()).any(|w| w == PRIVATE))
     })
 }
 
