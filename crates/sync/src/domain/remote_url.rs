@@ -144,17 +144,22 @@ fn network_or_file(scheme: &str, rest: &str) -> Result<RemoteKind, &'static str>
         return Err("it has a query or fragment (`?`, `#`), where tokens hide");
     }
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host_port = match authority.rsplit_once('@') {
+    let (user, host_port) = match authority.rsplit_once('@') {
         Some((user, host_port)) => {
             if user.contains(':') {
                 return Err(CREDENTIALS);
             }
             check_user(user)?;
-            host_port
+            (Some(user), host_port)
         }
-        None => authority,
+        None => (None, authority),
     };
     let (host, port) = split_port(host_port)?;
+    // `me:12/34@host/…` reads as host `me`, port `12`: a password with a
+    // `/`. Also refuses the rare `host:8443/@me/…`.
+    if user.is_none() && port.is_some() && path.contains('@') {
+        return Err(CREDENTIALS);
+    }
     check_host(host)?;
     if let Some(port) = port
         && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
@@ -197,9 +202,10 @@ fn scp(host_part: &str, path: &str) -> Result<RemoteKind, &'static str> {
         None => host_part,
     };
     check_host(host)?;
-    // `user:password@host:path` reads as host `user`, path `password@…`.
+    // `user:password@host:path` reads as host `user`, path `password@…`;
+    // a password with a `/` puts its `@` further on, still before a `:`.
     let first = path.split('/').next().unwrap_or_default();
-    if first.contains('@') {
+    if first.contains('@') || path.find('@').is_some_and(|at| path[at..].contains(':')) {
         return Err(CREDENTIALS);
     }
     if path.is_empty() {

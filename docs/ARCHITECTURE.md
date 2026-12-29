@@ -370,8 +370,12 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
      credentials. No control or invisible characters; no space in a network address; at most
      2,048 characters. A relative local path is refused: absolute only. A scheme is kept in
      lowercase, the only case git reads (`SSH://` would send it looking for a `remote-SSH` helper).
-     A refused URL is shown redacted, whatever the reason: the part before the host's `@` and any
-     `?`/`#` part become `***`, and if a token's shape is still left, the URL isn't shown at all.
+     A password with a `/` isn't taken for a path (`me:pa/ss@host:dots`), nor for a port and a path
+     (`https://me:12/34@host/…`; this also refuses the rare `https://host:8443/@me/…`).
+     A refused URL is shown filtered, then redacted, whatever the reason: the part before the
+     host's `@` (in scp's syntax, all up to the last `@`) and any `?`/`#` part become `***`. The URL
+     isn't shown at all if an `@` comes after a `://` URL's address (a password holding `/`, `?` or
+     `#`: where it ends can't be told), or if a token's shape is still left.
    - URLs and paths go after `--end-of-options`; `-c protocol.ext.allow=never` on every call.
    - git starts without the environment variables that redirect it (`GIT_DIR`, `GIT_WORK_TREE`,
      `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, …): every `GIT_*` except an

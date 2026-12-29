@@ -203,3 +203,79 @@ fn a_token_left_after_redaction_hides_the_url() {
         assert!(!message.contains(&t), "{message}");
     }
 }
+
+// --- Review of #18, round 2 ----------------------------------------------------
+
+/// Finding 1: a password holding `/`, `?`, `#` or `:` can't be told from
+/// the path, so the URL isn't shown at all, and no piece of it leaks.
+#[test]
+fn a_password_with_a_separator_is_not_shown_at_all() {
+    for sep in ['/', '?', '#', ':'] {
+        for url in [
+            format!("https://me:hun{sep}ter2@host/dots"),
+            format!("ssh://me:hun{sep}ter2@host/dots"),
+            format!("me:hun{sep}ter2@host:dots"),
+        ] {
+            let Err(e) = RemoteUrl::new(&url) else {
+                panic!("{url} accepted");
+            };
+            let (message, debug) = (e.to_string(), format!("{e:?}"));
+            for piece in ["hun", "ter2"] {
+                assert!(
+                    !message.contains(piece) && !debug.contains(piece),
+                    "{url}: {debug}"
+                );
+            }
+        }
+    }
+}
+
+/// Finding 2: such a password isn't taken for a path, or for a port then
+/// a path.
+#[test]
+fn a_password_read_as_a_path_is_refused() {
+    for url in [
+        "me:pa/ss@host:dots",
+        "https://me:12/34@host/dots",
+        "ssh://me:12/34@host/dots",
+    ] {
+        let message = RemoteUrl::new(url).unwrap_err().to_string();
+        assert!(message.contains("credentials"), "{message}");
+    }
+    // An `@` in a path is fine where nothing after it reads as a host.
+    for url in [
+        "host:dir/a@b",
+        "git@host:dir/a@b",
+        "https://host/@me/dots",
+        // With a user, the port is a port.
+        "https://me@host:8443/@x/dots",
+    ] {
+        assert!(RemoteUrl::new(url).is_ok(), "{url}");
+    }
+}
+
+/// Finding 3: a token split by an invisible character is joined by the
+/// filter, so the filter comes before the redaction.
+#[test]
+fn a_token_split_by_an_invisible_character_is_not_shown() {
+    let half = "T".repeat(18);
+    let split = ["gh", "p_", &half, "\u{200b}", &half].concat();
+    let joined = ["gh", "p_", &half, &half].concat();
+    let message = RemoteUrl::new(&format!("https://github.com/{split}/dots"))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("(not shown"), "{message}");
+    assert!(!message.contains(&joined), "{message}");
+}
+
+/// A local path has no address to redact: an `@` in it is a name, shown.
+#[test]
+fn a_refused_local_path_is_shown_whole() {
+    let message = RemoteUrl::new("/srv/me@home/dots\u{200b}")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("remote /srv/me@home/dots is refused"),
+        "{message}"
+    );
+}
