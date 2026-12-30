@@ -488,24 +488,26 @@ fn git_s_redirecting_variables_are_ignored() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_file_name_that_isnt_utf8_stops_the_push() {
+    use homr_sync::domain::BadName;
     use std::os::unix::ffi::OsStrExt;
     let lab = Lab::new();
-    let (repo, _, s) = lab.synced();
-    fs::write(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe9")), "x").unwrap();
+    let (repo, origin, s) = lab.synced();
+    let bad = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    fs::write(repo.join(bad), "x").unwrap();
     let e = s.push(&PushRequest::default()).unwrap_err();
     assert!(
         matches!(
             e,
             SyncError::NotUtf8 {
-                what: "file name",
+                name: BadName::File,
                 ..
             }
         ),
         "{e}"
     );
 
-    // Tracked, then renamed: the old name comes back until the rename is
-    // committed, which the advice says.
+    // Committed, then renamed in a new commit: the first still holds the
+    // name, and would be pushed, so the advice is to rewrite it.
     lab.git(&repo, &["add", "."]);
     lab.git(&repo, &["commit", "-qm", "bad name"]);
     let out = Command::new("git")
@@ -514,16 +516,30 @@ fn a_file_name_that_isnt_utf8_stops_the_push() {
         .arg("-C")
         .arg(&repo)
         .arg("mv")
-        .arg(std::ffi::OsStr::from_bytes(b"caf\xe9"))
+        .arg(bad)
         .arg("cafe")
         .output()
         .unwrap();
-    assert!(out.status.success());
-    let e = s.push(&PushRequest::default()).unwrap_err().to_string();
-    assert!(e.contains("rename it with git and commit that"), "{e}");
+    assert!(out.status.success(), "{out:?}");
     lab.git(&repo, &["commit", "-qm", "rename"]);
+    let e = s.push(&PushRequest::default()).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            SyncError::NotUtf8 {
+                name: BadName::Committed,
+                ..
+            }
+        ),
+        "{e}"
+    );
+
+    // Both commits made one: the name is gone from what is pushed.
+    lab.git(&repo, &["reset", "-q", "--soft", "origin/main"]);
+    lab.git(&repo, &["commit", "-qm", "cafe"]);
     let report = s.push(&PushRequest::default()).unwrap();
     assert!(report.pushed, "{report:?}");
+    assert_eq!(lab.files_in(&origin), ["a", "b", "cafe"]);
 }
 
 /// Pushes always go to `origin`, to the branch the upstream names there,
@@ -761,4 +777,56 @@ fn a_nested_repository_blocks_the_push() {
         }))
     );
     assert_eq!(lab.files_in(&origin), ["a", "b"]);
+}
+
+/// Finding 9: a name that isn't UTF-8 in a commit not pushed yet. Made
+/// through the index, so no file system holds it: this runs everywhere.
+#[cfg(unix)]
+#[test]
+fn a_committed_name_that_isnt_utf8_must_be_renamed_in_its_commit() {
+    use homr_sync::domain::BadName;
+    use std::os::unix::ffi::OsStrExt;
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    write(&repo, "cafe", "x");
+    let blob = lab.git(&repo, &["hash-object", "-w", "cafe"]);
+    let mut entry = OsString::from(format!("100644,{},", blob.trim()));
+    entry.push(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    let out = Command::new("git")
+        .env_clear()
+        .envs(lab.env.iter().cloned())
+        .arg("-C")
+        .arg(&repo)
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(entry)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    lab.git(&repo, &["commit", "-qm", "bad name"]);
+
+    // Renamed in a new commit: the first still holds the name.
+    lab.git(&repo, &["rm", "-q", "--cached", "-r", "."]);
+    lab.git(&repo, &["add", "."]);
+    lab.git(&repo, &["commit", "-qm", "rename"]);
+    assert!(lab.git(&repo, &["status", "--porcelain"]).is_empty());
+    let e = s.push(&PushRequest::default()).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            SyncError::NotUtf8 {
+                name: BadName::Committed,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert!(e.to_string().contains("rename it in that commit"), "{e}");
+    assert_eq!(lab.files_in(&origin), ["a", "b"], "nothing sent");
+
+    // Both commits made one: the name is gone from what is pushed.
+    lab.git(&repo, &["reset", "-q", "--soft", "origin/main"]);
+    lab.git(&repo, &["commit", "-qm", "cafe"]);
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed, "{report:?}");
+    assert_eq!(lab.files_in(&origin), ["a", "b", "cafe"]);
 }

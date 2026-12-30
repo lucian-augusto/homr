@@ -32,10 +32,11 @@ pub enum SyncError {
     /// homr can't name it, so can't scan or stage it safely: a lossy
     /// conversion could make two files one.
     #[error(
-        "the {what} {path:?} isn't valid UTF-8, which homr can't handle: rename it with git \
-         and commit that (git mv, git commit), then try again"
+        "the {} {path:?} isn't valid UTF-8, which homr can't handle: {}",
+        .name.what(),
+        .name.fix()
     )]
-    NotUtf8 { what: &'static str, path: String },
+    NotUtf8 { name: BadName, path: String },
     /// `origin` has a push URL of its own (`remote.origin.pushurl`):
     /// changing its URL alone would leave pushes going to the old one.
     #[error(
@@ -65,6 +66,40 @@ fn files_look(findings: &[Finding]) -> String {
     }
 }
 
+/// Where a name that isn't UTF-8 was found, which decides how to fix it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadName {
+    /// A file in the working tree or the index.
+    File,
+    /// A file in a commit not pushed yet: renaming it in a new commit
+    /// doesn't help, as that commit would still be pushed.
+    Committed,
+    /// A branch.
+    Branch,
+}
+
+impl BadName {
+    fn what(self) -> &'static str {
+        match self {
+            Self::File | Self::Committed => "file name",
+            Self::Branch => "branch name",
+        }
+    }
+
+    fn fix(self) -> &'static str {
+        match self {
+            Self::File => {
+                "rename it (if git tracks it, with git mv, and commit that), then try again"
+            }
+            Self::Committed => {
+                "it is in a commit not pushed yet, so rename it in that commit (git commit \
+                 --amend if it is the last one, git rebase -i if not), then try again"
+            }
+            Self::Branch => "rename the branch (git branch -m), then try again",
+        }
+    }
+}
+
 impl SyncError {
     /// The URL is shown filtered, then redacted ([`redact`]), whatever the
     /// reason: a URL refused for its credentials must not print them. The
@@ -86,11 +121,11 @@ impl SyncError {
         }
     }
 
-    /// `path` (a file name, a branch name: `what`) as git gave it, shown
-    /// lossily and filtered.
-    pub fn not_utf8(what: &'static str, path: &[u8]) -> Self {
+    /// `path` (what `name` says it is) as git gave it, shown lossily and
+    /// filtered.
+    pub fn not_utf8(name: BadName, path: &[u8]) -> Self {
         Self::NotUtf8 {
-            what,
+            name,
             path: text::plain(&String::from_utf8_lossy(path)),
         }
     }
@@ -296,9 +331,9 @@ mod tests {
     #[test]
     fn a_name_that_isnt_utf8_is_shown_lossily_and_filtered() {
         assert_eq!(
-            SyncError::not_utf8("file name", b"caf\xe9\x1b[2J.conf").to_string(),
+            SyncError::not_utf8(BadName::File, b"caf\xe9\x1b[2J.conf").to_string(),
             "the file name \"caf\u{fffd}[2J.conf\" isn't valid UTF-8, which homr can't handle: \
-             rename it with git and commit that (git mv, git commit), then try again"
+             rename it (if git tracks it, with git mv, and commit that), then try again"
         );
     }
 

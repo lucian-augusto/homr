@@ -366,8 +366,10 @@ follows `origin/main` pushes to `main`.
 
 **Names must be UTF-8.** git gives file and branch names as bytes. One that isn't valid UTF-8 stops
 the command and is named: converting it lossily could make two files one, for the scan and for
-`--allow-secret`. A tracked one comes back (as a rename's old name) until the rename is committed, so
-the message says to rename it with git and commit that.
+`--allow-secret`. The advice depends on where it is. In the working tree or the index: rename it
+(with `git mv`, and commit that, if git tracks it). In a commit not pushed yet: rename it in that
+commit (`git commit --amend`, `git rebase -i`), since a later commit that renames it would still push
+the first. In a branch name: rename the branch.
 
 ## 7. Security design
 

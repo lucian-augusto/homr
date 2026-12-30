@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::domain::{Change, ChangeKind, CommittedFile, SyncError};
+use crate::domain::{BadName, Change, ChangeKind, CommittedFile, SyncError};
 
 /// `git status --porcelain=v2 --branch -z`, the upstream's remote aside.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -16,8 +16,8 @@ pub(super) struct Status {
 }
 
 /// `what` (a file name, a branch name) as text, or the error that says so.
-fn utf8(what: &'static str, bytes: &[u8]) -> Result<String, SyncError> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| SyncError::not_utf8(what, bytes))
+fn utf8(name: BadName, bytes: &[u8]) -> Result<String, SyncError> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| SyncError::not_utf8(name, bytes))
 }
 
 /// A path from git's `action`: never empty.
@@ -25,7 +25,13 @@ fn git_path(action: &'static str, bytes: &[u8]) -> Result<String, SyncError> {
     if bytes.is_empty() {
         return Err(malformed(action, "an empty path"));
     }
-    utf8("file name", bytes)
+    // From diff-tree, the name is in a commit not pushed yet.
+    let name = if action == "diff-tree" {
+        BadName::Committed
+    } else {
+        BadName::File
+    };
+    utf8(name, bytes)
 }
 
 fn malformed(action: &'static str, what: &str) -> SyncError {
@@ -68,10 +74,10 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
             Some(b'#') => {
                 if let Some(head) = entry.strip_prefix(b"# branch.head ") {
                     status.branch = (head != b"(detached)")
-                        .then(|| utf8("branch name", head))
+                        .then(|| utf8(BadName::Branch, head))
                         .transpose()?;
                 } else if let Some(name) = entry.strip_prefix(b"# branch.upstream ") {
-                    upstream = Some(utf8("branch name", name)?);
+                    upstream = Some(utf8(BadName::Branch, name)?);
                 } else if let Some(ab) = entry.strip_prefix(b"# branch.ab ") {
                     counts =
                         Some(ahead_behind(ab).ok_or_else(|| malformed("status", "branch.ab"))?);
@@ -262,7 +268,7 @@ mod tests {
         assert!(matches!(
             status(&out),
             Err(SyncError::NotUtf8 {
-                what: "file name",
+                name: BadName::File,
                 ..
             })
         ));
@@ -271,10 +277,26 @@ mod tests {
         assert!(matches!(
             status(&out),
             Err(SyncError::NotUtf8 {
-                what: "branch name",
+                name: BadName::Branch,
                 ..
             })
         ));
+        // In a commit, renaming it in a new one doesn't help: the advice
+        // says to rename it in that commit.
+        let mut out = b"c0ffee01\0:000000 100644 0 b A\0caf\xe9".to_vec();
+        out.push(0);
+        let e = files_of_commits(&out).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                SyncError::NotUtf8 {
+                    name: BadName::Committed,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("rename it in that commit"), "{e}");
     }
 
     #[test]

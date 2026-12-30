@@ -10,7 +10,7 @@ mod report;
 mod secrets;
 
 pub use commit_message::CommitMessage;
-pub use error::{SyncError, shown_remote};
+pub use error::{BadName, SyncError, shown_remote};
 pub use remote_url::{RemoteKind, RemoteUrl};
 pub use repo_status::{
     Change, ChangeKind, CommittedFile, ORIGIN, PullBlocked, PushBlocked, RepoStatus, Upstream,
