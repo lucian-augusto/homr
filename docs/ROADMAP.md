@@ -61,7 +61,7 @@ Decisions:
 3. [x] `git_cli` adapter: one place that builds every command (`-C`, `--end-of-options`,
        `-c protocol.ext.allow=never`, `GIT_*` scrubbed but for an allowlist, message on stdin, output
        captured and filtered); tested against real git and a local bare repository
-4. [ ] CLI: `init` (repository + starter manifest), `clone <url>`, `remote [<url>]`, `status` (adds
+4. [x] CLI: `init` (repository + starter manifest), `clone <url>`, `remote [<url>]`, `status` (adds
        the repository's state), `push [-m] [--allow-secret <path>]` (alias `update`)
 5. [ ] `refresh` (alias `pull`): note active packages' files → fetch and fast-forward → link what's new
        → remove links of files the pull deleted. The one place `sync` and `packages` meet, in `app`.

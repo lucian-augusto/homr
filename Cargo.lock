@@ -106,6 +106,7 @@ dependencies = [
  "clap",
  "homr-kernel",
  "homr-packages",
+ "homr-sync",
  "serde",
  "tempfile",
  "toml",

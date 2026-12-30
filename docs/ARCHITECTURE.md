@@ -508,11 +508,27 @@ Global: `--repo <path>` (else `repo` in `~/.config/homr/config.toml`, else `~/do
 - **`config.toml`.** One key for now, `repo`: an absolute path, or one starting with `~/`. A relative
   one is refused (relative to what?), and so is an unknown key, a file past 64 KiB, or one that isn't
   UTF-8. `--repo` may be relative: to the working directory.
+- **`init` and `clone`** point homr at the repository they make. With no `config.toml` (and a
+  repository other than `~/dotfiles`), one is written naming it (`repo = "~/…"`). One that is there
+  is never rewritten: homr prints the line to put in it. `init` writes a starter `homr.toml`, all
+  comments, unless the repository has one.
+- **`status`** ends with the repository's state when no package is named: the branch, `origin`, how
+  the branch stands against what it follows (as of the last fetch: `status` doesn't fetch), and the
+  changes a push would commit (named up to 20). Counts are shown only when they mean something: a
+  detached `HEAD`, no commit yet, no upstream, a branch that follows a remote other than `origin`
+  (shown redacted) and an upstream that isn't on the remote are said instead. git failing doesn't fail
+  `status`: the packages' part stands, with a warning.
+- **`push`** says what it committed and that it pushed, or "Nothing to push" ("yet", before the first
+  commit). A finding stops it with exit 1: each file once, what it looks like, and every commit not
+  pushed yet that holds it, then how to take it out or let it through. A file let through with
+  `--allow-secret`, and an `--allow-secret` that matched nothing, are warnings. A URL is taken as
+  text and checked by homr, so a refused one is shown redacted (clap would quote it whole).
 - **Exit status.** 0 when done; 1 on an error, or when a plan has conflicts (then nothing changed, a
   dry run included, so a script can ask "would this work?"); 2 for a command line homr can't read.
   An error can come after a change (`PartlyApplied` says how far it got). A closed pipe (`homr list |
   head -1`) stops a report quietly and keeps the code. Any other failure to print is said on stderr:
-  `list`, `status` and `profiles` then exit 1, since their report is their result; `link`, `unlink`
+  `list`, `status`, `profiles` and `remote` (showing it) then exit 1, since their report is their
+  result; `link`, `unlink`
   and `apply` keep their code, since their changes were made. Warnings still reach stderr after
   stdout fails.
 - **Output.** Results to stdout, warnings and errors to stderr (`homr: warning: …`,

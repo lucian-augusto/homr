@@ -7,6 +7,28 @@ use std::path::PathBuf;
 
 use homr::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, Env};
 
+/// What git needs, and a git configuration of the test's own (identity,
+/// `main`), so the developer's never leaks in.
+fn git_env(home: &std::path::Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let config = home.parent().unwrap().join("gitconfig");
+    if !config.exists() {
+        fs::write(
+            &config,
+            "[user]\n\tname = Tester\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n",
+        )
+        .unwrap();
+    }
+    let mut vars = vec![
+        ("HOME".into(), home.as_os_str().to_owned()),
+        ("GIT_CONFIG_GLOBAL".into(), config.into_os_string()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+    ];
+    if let Some(path) = std::env::var_os("PATH") {
+        vars.push(("PATH".into(), path));
+    }
+    vars
+}
+
 struct Home {
     _tmp: tempfile::TempDir,
     home: PathBuf,
@@ -52,6 +74,7 @@ impl Home {
             config_home: None,
             state_home: None,
             cwd: Some(self.home.clone()),
+            vars: git_env(&self.home),
         }
     }
 

@@ -77,3 +77,59 @@ fn after_two_dashes_a_word_is_a_value() {
 fn no_command_is_allowed() {
     assert!(parse(&[]).unwrap().command.is_none());
 }
+
+#[test]
+fn the_git_commands() {
+    assert!(matches!(
+        parse(&["init"]).unwrap().command,
+        Some(Command::Init)
+    ));
+    let Some(Command::Clone { url }) = parse(&["clone", "git@github.com:me/d.git"])
+        .unwrap()
+        .command
+    else {
+        panic!("not clone");
+    };
+    assert_eq!(url, "git@github.com:me/d.git");
+    assert!(matches!(
+        parse(&["remote"]).unwrap().command,
+        Some(Command::Remote { url: None })
+    ));
+
+    let Some(Command::Push {
+        message,
+        allow_secret,
+    }) = parse(&[
+        "update",
+        "-m",
+        "Tidy",
+        "--allow-secret",
+        "a/.env",
+        "--allow-secret",
+        "b",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("not push");
+    };
+    assert_eq!(message.unwrap().as_str(), "Tidy");
+    assert_eq!(allow_secret, ["a/.env", "b"]);
+    let Some(Command::Push { message, .. }) = parse(&["push"]).unwrap().command else {
+        panic!("not push");
+    };
+    assert!(message.is_none());
+
+    let kind = |args: &[&str]| parse(args).unwrap_err().kind();
+    assert_eq!(kind(&["clone"]), ErrorKind::MissingRequiredArgument);
+    assert_eq!(kind(&["push", "-m", ""]), ErrorKind::ValueValidation);
+    assert_eq!(kind(&["remote", "a", "b"]), ErrorKind::UnknownArgument);
+}
+
+/// A refused URL is homr's to report, redacted: clap would quote it whole.
+#[test]
+fn a_url_is_taken_as_text() {
+    let url = "https://me:secret@example.com/d.git";
+    assert!(parse(&["clone", url]).is_ok());
+    assert!(parse(&["remote", url]).is_ok());
+}

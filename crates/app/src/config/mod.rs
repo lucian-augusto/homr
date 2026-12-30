@@ -4,8 +4,9 @@
 //! The folders follow the XDG base directories on macOS too (never
 //! `~/Library`): a dotfiles tool's own config belongs where dotfiles go.
 
-use std::fs::File;
-use std::io::{self, Read};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -26,6 +27,10 @@ pub struct Env {
     pub state_home: Option<PathBuf>,
     /// The working directory, for a relative `--repo`.
     pub cwd: Option<PathBuf>,
+    /// The whole environment, for git: the SSH agent, credential helpers
+    /// and `~/.gitconfig` keep working. The git adapter drops the `GIT_*`
+    /// variables that could point git elsewhere.
+    pub vars: Vec<(OsString, OsString)>,
 }
 
 impl Env {
@@ -36,6 +41,7 @@ impl Env {
             config_home: var("XDG_CONFIG_HOME"),
             state_home: var("XDG_STATE_HOME"),
             cwd: std::env::current_dir().ok(),
+            vars: std::env::vars_os().collect(),
         }
     }
 
@@ -157,6 +163,62 @@ fn read_capped(path: &Path) -> anyhow::Result<Option<String>> {
     let text =
         String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{} isn't UTF-8 text", show(path)))?;
     Ok(Some(text))
+}
+
+/// What [`point_at`] did about `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pointed {
+    /// homr already uses this repository.
+    Already,
+    /// There was no `config.toml`: one was written, naming it.
+    Written(PathBuf),
+    /// `config.toml` names another one (or none: `~/dotfiles`), and homr
+    /// doesn't rewrite a file you may have edited: the line to put there.
+    Elsewhere { config: PathBuf, line: String },
+    /// The path can't be written in `config.toml` (it isn't UTF-8).
+    Unwritable,
+}
+
+/// Make `repo` the one homr uses: write a `config.toml` that names it,
+/// if there is none and it isn't the default already.
+pub fn point_at(repo: &Path, env: &Env) -> anyhow::Result<Pointed> {
+    let home = env.home()?;
+    if Config::load(env)?.repo == repo {
+        return Ok(Pointed::Already);
+    }
+    let Some(text) = repo.to_str() else {
+        return Ok(Pointed::Unwritable);
+    };
+    // `~/…` below `$HOME`, as a person would write it.
+    let shown = match repo.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => match rest.to_str() {
+            Some(rest) => format!("~/{rest}"),
+            None => return Ok(Pointed::Unwritable),
+        },
+        Err(_) => text.to_owned(),
+    };
+    let line = format!("repo = {}", toml::Value::String(shown));
+    let config = env.config_file()?;
+    if let Some(dir) = config.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", show(dir)))?;
+    }
+    // Never over a file that is there, even one made a moment ago.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&config);
+    let mut file = match file {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Ok(Pointed::Elsewhere { config, line });
+        }
+        Err(e) => return Err(e).with_context(|| format!("creating {}", show(&config))),
+    };
+    writeln!(file, "# homr's settings\n{line}")
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", show(&config)))?;
+    Ok(Pointed::Written(config))
 }
 
 /// Where the repository is: `--repo` (relative to the working directory),

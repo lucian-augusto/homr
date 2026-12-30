@@ -63,6 +63,11 @@ pub fn status(services: &Services, only: &[PackageName], io: &mut Io) -> anyhow:
         }
         package_status(package, io);
     }
+    // The repository's state when the whole is asked for.
+    if only.is_empty() {
+        io.line("");
+        super::sync::repository(services, io);
+    }
     io.warnings(&overview.warnings);
     Ok(EXIT_OK)
 }
