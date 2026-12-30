@@ -4,5 +4,10 @@
 //!
 //! - [`domain`]: remote URLs, commit messages, the repository's status and
 //!   the secret scanner (no I/O)
+//! - [`application`]: the service behind the inbound port
+//! - [`port`]: what the feature offers the UI (`inbound`) and what it needs
+//!   from git (`outbound`)
 
+pub mod application;
 pub mod domain;
+pub mod port;

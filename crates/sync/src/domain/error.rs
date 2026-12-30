@@ -3,12 +3,52 @@
 
 use homr_kernel::text;
 
+use super::{Finding, PullBlocked, PushBlocked};
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SyncError {
     #[error("remote {url} is refused: {reason}")]
     InvalidRemote { url: String, reason: &'static str },
     #[error("commit message refused: {0}")]
     InvalidMessage(&'static str),
+    #[error(
+        "the dotfiles folder isn't a git repository yet: run `homr init`, or `homr clone <url>`"
+    )]
+    NotARepository,
+    #[error("the dotfiles folder is already a git repository: nothing was cloned")]
+    AlreadyARepository,
+    #[error("the repository has no remote yet: set one with `homr remote <url>`")]
+    NoRemote,
+    #[error("can't pull: {}", .0.describe())]
+    PullBlocked(PullBlocked),
+    #[error("can't push: {}", .0.describe())]
+    PushBlocked(PushBlocked),
+    /// Nothing was staged. The findings are listed by the caller.
+    #[error(
+        "push stopped, nothing was staged: {} like secrets (let one through with --allow-secret <path>)",
+        files_look(.0)
+    )]
+    SecretsFound(Vec<Finding>),
+    /// git refused or failed; `detail` is what it said, filtered.
+    #[error("git {action} failed: {detail}")]
+    Git {
+        action: &'static str,
+        detail: String,
+    },
+}
+
+/// One file found in several commits is one file.
+fn files_look(findings: &[Finding]) -> String {
+    let n = findings
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if n == 1 {
+        "1 file looks".to_owned()
+    } else {
+        format!("{n} files look")
+    }
 }
 
 impl SyncError {
@@ -21,6 +61,62 @@ impl SyncError {
             reason,
         }
     }
+
+    /// `detail` (git's own words) is filtered, then redacted
+    /// here (each URL as a refused one is, each token's shape as `***`): git
+    /// may repeat a remote's URL.
+    pub fn git(action: &'static str, detail: &str) -> Self {
+        Self::Git {
+            action,
+            detail: redact_text(&text::plain(detail.trim())),
+        }
+    }
+}
+
+/// Text that may hold URLs, safe to print: in each word (between spaces:
+/// a quote or a bracket may be part of a password), a URL is redacted as a
+/// refused one is, from its scheme on; a word that looks like a token
+/// becomes `***`.
+fn redact_text(said: &str) -> String {
+    let mut shown = String::with_capacity(said.len());
+    let mut word = String::new();
+    for c in said.chars() {
+        if c.is_whitespace() {
+            shown.push_str(&redact_word(&word));
+            word.clear();
+            shown.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    shown.push_str(&redact_word(&word));
+    shown
+}
+
+fn redact_word(word: &str) -> String {
+    if let Some(at) = word.find("://") {
+        // What opens the word (a quote, a bracket) is kept before the scheme.
+        let before = word[..at]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        return format!("{}{}", redact_word(before), redact(&word[before.len()..]));
+    }
+    // scp's syntax with a password (`me:pw@host:path`).
+    if word
+        .rsplit_once('@')
+        .is_some_and(|(user, _)| user.contains(':'))
+    {
+        redact(word)
+    } else if super::scan_content(word.as_bytes()).is_some() {
+        "***".to_owned()
+    } else {
+        word.to_owned()
+    }
+}
+
+/// A remote as git has it (it may have been set by hand, credentials and
+/// all), safe to print: filtered, then redacted as a refused URL is.
+pub fn shown_remote(url: &str) -> String {
+    redact(&text::plain(url))
 }
 
 /// `url` safe to print. Its address's user part (a user, a password, a
@@ -77,4 +173,118 @@ fn redact(url: &str) -> String {
         return TOKEN.to_owned();
     }
     shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::SecretKind;
+
+    fn found(n: usize) -> SyncError {
+        SyncError::SecretsFound(
+            (0..n)
+                .map(|i| Finding {
+                    path: format!("f{i}"),
+                    kind: SecretKind::PrivateKey,
+                    commit: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Review of #19, finding 4: git may repeat a URL, credentials and all.
+    #[test]
+    fn credentials_in_what_git_says_are_redacted() {
+        let token = ["gh", "p_", &"a".repeat(36)].concat();
+        for said in [
+            "fatal: unable to access 'https://me:hunter2@host/x/': 403".to_owned(),
+            "fatal: repository \"https://me:hunter2@host/x\" not found".to_owned(),
+            "remote: <https://hunter2@host/x>".to_owned(),
+            "fatal: could not read from 'me:hunter2@host:dots'".to_owned(),
+            // Round 2, finding 3: quotes and brackets are valid in a password.
+            "fatal: unable to access 'https://me:hun'ter2@host/x/'".to_owned(),
+            "fatal: unable to access 'https://me:hun(ter2@host/x/'".to_owned(),
+            "fatal: repository \"https://hun)ter2@host/x\" not found".to_owned(),
+            format!("remote: token {token} revoked"),
+            "fatal: 'https://host/x?access_token=hunter2' not found".to_owned(),
+        ] {
+            let shown = SyncError::git("fetch", &said).to_string();
+            // No piece of the password either: a quote may have split it.
+            for piece in ["hun", "ter2", token.as_str()] {
+                assert!(!shown.contains(piece), "{shown}");
+            }
+        }
+        assert_eq!(
+            SyncError::git(
+                "fetch",
+                "fatal: unable to access 'https://me:hunter2@host/x/': 403"
+            )
+            .to_string(),
+            "git fetch failed: fatal: unable to access 'https://***@host/x/': 403"
+        );
+        assert_eq!(
+            SyncError::git(
+                "push",
+                "error: failed to push some refs to 'git@github.com:me/dots'"
+            )
+            .to_string(),
+            "git push failed: error: failed to push some refs to 'git@github.com:me/dots'",
+            "nothing to hide"
+        );
+    }
+
+    /// Filtered before redacted: an invisible character can't split a
+    /// token past the redaction, then be dropped.
+    #[test]
+    fn a_split_token_in_what_git_says_is_hidden() {
+        let half = "a".repeat(18);
+        let split = ["gh", "p_", &half, "\u{200b}", &half].concat();
+        assert_eq!(
+            SyncError::git("push", &format!("remote: {split}")).to_string(),
+            "git push failed: remote: ***"
+        );
+    }
+
+    /// Round 2, finding 2: one file in several commits is one file.
+    #[test]
+    fn findings_are_counted_as_files() {
+        let at = |path: &str, commit: Option<&str>| Finding {
+            path: path.into(),
+            kind: SecretKind::PrivateKey,
+            commit: commit.map(str::to_owned),
+        };
+        let one = SyncError::SecretsFound(vec![
+            at("a/.env", Some("c1")),
+            at("a/.env", Some("c2")),
+            at("a/.env", None),
+        ]);
+        assert!(
+            one.to_string().contains(": 1 file looks like secrets"),
+            "{one}"
+        );
+        let two =
+            SyncError::SecretsFound(vec![at("a/.env", Some("c1")), at("b/id_rsa", Some("c1"))]);
+        assert!(
+            two.to_string().contains(": 2 files look like secrets"),
+            "{two}"
+        );
+    }
+
+    #[test]
+    fn messages_count_and_filter() {
+        assert!(found(1).to_string().contains(": 1 file looks like secrets"));
+        assert!(found(3).to_string().contains(": 3 files look like secrets"));
+        assert_eq!(
+            SyncError::git("push", "  remote: \u{1b}]0;x\u{7}hi\n").to_string(),
+            "git push failed: remote: ]0;xhi"
+        );
+        assert_eq!(
+            SyncError::PullBlocked(PullBlocked::NoUpstream).to_string(),
+            format!("can't pull: {}", PullBlocked::NoUpstream.describe())
+        );
+        assert_eq!(
+            SyncError::PushBlocked(PushBlocked::Detached).to_string(),
+            format!("can't push: {}", PushBlocked::Detached.describe())
+        );
+    }
 }

@@ -287,7 +287,7 @@ Rules (as in revu):
   altogether is reported as skipped. The adapter finds each part by its exact name among the
   directory's entries, never by opening the path, so a name written with the other form of an
   accent (macOS) is skipped too.
-- **Refresh** (`homr refresh`): `git pull --ff-only`, link what is new, and remove the links of
+- **Refresh** (`homr refresh`): fetch and fast-forward only, link what is new, and remove the links of
   files the pull deleted (found as `unlink` finds them; the list of files before the pull is a
   cross-check).
 
@@ -321,8 +321,20 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
 | `homr clone <url>` | `git clone --no-recurse-submodules --end-of-options <url> <path>` |
 | `homr remote [<url>]` | `git remote get-url origin` / `git remote add|set-url origin --end-of-options <url>` |
 | `homr status` | `git status --porcelain=v2 --branch -z --untracked-files=all` |
-| `homr refresh` | `git pull --ff-only --no-recurse-submodules` |
-| `homr push` | status → secret scan → `git add --all` → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
+| `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin` → status → `git merge --ff-only @{upstream}` |
+| `homr push` | `git fetch --prune origin` → status → secret scan of the changes and of the commits not yet pushed → `git add --all` of exactly the scanned paths that have an unstaged part (`--pathspec-from-file=- --pathspec-file-nul`, literal) → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
+
+Fetch and fast-forward are two steps rather than `git pull --ff-only`, so homr checks the fresh
+ahead/behind counts in between and says plainly when the branches have diverged. What needs no
+network (a conflict, a detached `HEAD`, no upstream) is checked before fetching. A push fetches first
+too, a first one included, so a branch behind its upstream stops before a commit is made, and so
+does an unreachable remote. Fetching prunes: after `homr remote <url>`, the old remote's branches
+don't pass for the new one's, so an upstream the new remote doesn't have reads as none (the push sets
+it again and sends the branch), and the old remote's history isn't taken as already pushed: the scan
+covers every commit the new remote lacks. Only the paths the scan saw are staged, and of them only those with a part in the working
+tree not yet staged: what git staged itself (`git mv`, `git rm`, `git rm --cached`) is committed as
+it is, and git isn't handed a path it no longer has. A file created during the scan isn't swept in
+unscanned; one edited during it can be, as `git add` reads it again.
 
 ## 7. Security design
 
@@ -390,10 +402,15 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
    `secring.*`, `gh/hosts.yml`, `aws/credentials`), and its first 64 KiB by content (private-key
    headers; GitHub, AWS, Slack, Anthropic and OpenAI token shapes, each starting a word). A finding
    stops the push and names the file; `--allow-secret <path>` lets one through, by its exact path.
+   The commits a push would send are scanned the same way (the files each adds or changes, as the
+   commit holds them): a secret committed with plain `git commit` stops the push too, and the
+   finding names the commit, since deleting the file later leaves it in the history.
    The rules catch the common accident, not every secret.
 8. *Untrusted text is printed through `text::plain`*: control characters (escape sequences),
    bidi controls, zero-width and tag characters are dropped from file names, package names from the
    repository, and everything git prints. git's output is captured and filtered, never passed through;
+   in what git says, a URL is redacted as a refused one is, from its scheme to the next space (a quote
+   or a bracket may be part of a password), and a token's shape becomes `***`;
    prompts for passwords and passphrases go to the terminal directly, as git and ssh open it themselves.
 9. *State is private.* `~/.local/state/homr` is created 0700 (a link there is refused) and
    `state.toml` 0600, written to a new file and renamed into place. It is changed under a lock
