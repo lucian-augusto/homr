@@ -201,7 +201,10 @@ impl SyncRepository for SyncService {
         let ahead = status.upstream.as_ref().map_or(0, |u| u.ahead);
         // A gone upstream is made again by the push, commits or not.
         let gone = status.upstream.as_ref().is_some_and(|u| u.gone);
-        let pushed = committed > 0 || ahead > 0 || set_upstream || gone;
+        // With no commit at all, there is nothing to push yet: git would
+        // fail on `HEAD`.
+        let pushed = (committed > 0 || ahead > 0 || set_upstream || gone)
+            && !(status.unborn && committed == 0);
         if pushed {
             self.git.push(set_upstream)?;
         }

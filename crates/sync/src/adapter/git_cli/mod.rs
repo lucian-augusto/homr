@@ -47,8 +47,6 @@ impl GitCli {
         self.git.run(action, true, args, None)
     }
 
-    /// The upstream's remote and its branch there, for `branch` (a full
-    /// ref): empty strings if it has none.
     /// The branch's `key` setting (`remote`, `merge`), if set.
     fn branch_setting(&self, branch: &str, key: &str) -> Result<Option<String>, SyncError> {
         let output = self.git.output(
@@ -177,6 +175,7 @@ impl GitRepository for GitCli {
         };
         Ok(RepoStatus {
             branch: parsed.branch,
+            unborn: parsed.unborn,
             upstream,
             changes: parsed.changes,
         })
@@ -272,16 +271,22 @@ impl GitRepository for GitCli {
     }
 
     fn push(&self, set_upstream: bool) -> Result<(), SyncError> {
-        let branch = if set_upstream {
-            None
+        let head = self.run("symbolic-ref", &command::current_branch())?;
+        let head = String::from_utf8_lossy(&head).trim_end().to_owned();
+        let branch = head.strip_prefix("refs/heads/").unwrap_or(&head);
+        let merge = self
+            .branch_setting(branch, "merge")?
+            .filter(|m| !m.is_empty());
+        // With no upstream git shows, the branch may still follow one on
+        // origin that origin's fetch doesn't cover (a single-branch clone):
+        // its own branch there, not one named like it, is where it goes.
+        let target = if set_upstream {
+            let on_origin = self.branch_setting(branch, "remote")?.as_deref() == Some(ORIGIN);
+            merge.filter(|_| on_origin)
         } else {
-            let head = self.run("symbolic-ref", &command::current_branch())?;
-            let head = String::from_utf8_lossy(&head).trim_end().to_owned();
-            let branch = head.strip_prefix("refs/heads/").unwrap_or(&head);
-            self.branch_setting(branch, "merge")?
-                .filter(|m| !m.is_empty())
+            merge
         };
-        self.run("push", &command::push(branch.as_deref()))
+        self.run("push", &command::push(target.as_deref(), set_upstream))
             .map(drop)
     }
 }

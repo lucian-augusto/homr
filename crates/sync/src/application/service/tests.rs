@@ -147,6 +147,7 @@ impl GitRepository for FakeGit {
 fn on_main(upstream: Option<(u32, u32)>, changes: &[(&str, ChangeKind)]) -> RepoStatus {
     RepoStatus {
         branch: Some("main".into()),
+        unborn: false,
         upstream: upstream.map(|(ahead, behind)| Upstream {
             name: "origin/main".into(),
             remote: ORIGIN.into(),
@@ -653,4 +654,31 @@ fn a_gone_upstream_is_pushed_to_again() {
     let report = s.push(&push(&[])).unwrap();
     assert!(report.pushed && !report.set_upstream, "{report:?}");
     assert_eq!(git.actions(), ["fetch", "push"]);
+}
+
+/// Review of #21, round 3: an empty clone with nothing to commit has
+/// nothing to push yet, though its upstream isn't on the remote.
+#[test]
+fn nothing_is_pushed_before_the_first_commit() {
+    let mut status = on_main(Some((0, 0)), &[]);
+    status.unborn = true;
+    status.upstream.as_mut().unwrap().gone = true;
+    let (s, git) = service(repo(status.clone()));
+    let report = s.push(&push(&[])).unwrap();
+    assert!(!report.pushed, "{report:?}");
+    assert_eq!(git.actions(), ["fetch"]);
+
+    status.upstream = None;
+    let (s, git) = service(repo(status));
+    assert!(!s.push(&push(&[])).unwrap().pushed, "nor a first push");
+    assert_eq!(git.actions(), ["fetch"]);
+
+    let mut status = on_main(Some((0, 0)), &[("first", ChangeKind::Untracked)]);
+    status.unborn = true;
+    let (s, _) = service(repo(status));
+    let report = s.push(&push(&[])).unwrap();
+    assert!(
+        report.pushed && report.committed == 1,
+        "the first commit is"
+    );
 }

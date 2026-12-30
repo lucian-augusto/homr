@@ -10,6 +10,8 @@ use crate::domain::{BadName, Change, ChangeKind, CommittedFile, SyncError};
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Status {
     pub branch: Option<String>,
+    /// No commit yet (`# branch.oid (initial)`).
+    pub unborn: bool,
     /// Its name, and ahead and behind: no counts if it is gone.
     pub upstream: Option<(String, Option<(u32, u32)>)>,
     pub changes: Vec<Change>,
@@ -66,7 +68,9 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
     while let Some(entry) = entries.next() {
         match entry.first() {
             Some(b'#') => {
-                if let Some(head) = entry.strip_prefix(b"# branch.head ") {
+                if entry == b"# branch.oid (initial)" {
+                    status.unborn = true;
+                } else if let Some(head) = entry.strip_prefix(b"# branch.head ") {
                     status.branch = (head != b"(detached)")
                         .then(|| utf8(BadName::Branch, head))
                         .transpose()?;
@@ -252,6 +256,9 @@ mod tests {
     fn a_detached_head_and_a_gone_upstream() {
         let s = status(&nul(&["# branch.head (detached)"])).unwrap();
         assert_eq!(s.branch, None);
+        assert!(!s.unborn);
+        let new = status(&nul(&["# branch.oid (initial)", "# branch.head main"])).unwrap();
+        assert!(new.unborn, "no commit yet");
         let gone = nul(&["# branch.head main", "# branch.upstream origin/main"]);
         assert_eq!(
             status(&gone).unwrap().upstream,

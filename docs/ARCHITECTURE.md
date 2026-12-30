@@ -326,7 +326,7 @@ puts URLs, paths and revisions after `--end-of-options`:
 | `homr remote [<url>]` | `git config --get remote.origin.url` / `git remote add|set-url origin <url>`, refused while `remote.origin.pushurl` is set |
 | `homr status` | `git --no-optional-locks status --porcelain=v2 --branch -z --untracked-files=all --ignore-submodules=dirty`, and `git config --get branch.<name>.remote` for the remote the branch follows |
 | `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin` → status → `git merge --ff-only @{upstream}` |
-| `homr push` | `git fetch --prune --no-recurse-submodules origin` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --set-upstream origin HEAD` for a first push |
+| `homr push` | `git fetch --prune --no-recurse-submodules origin` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --set-upstream origin HEAD` for a first push (`HEAD:<its branch>` if the branch already follows one on `origin` that `origin`'s fetch doesn't cover, as after a single-branch clone); nothing before the first commit |
 
 The commits a push would send are those on no `origin` branch (`git rev-list HEAD --not
 --remotes=origin`). Their files come from one `git diff-tree --stdin -r -z --no-renames -m --root`
@@ -345,7 +345,7 @@ does an unreachable remote. A first push has no upstream to compare with, though
 already has commits (a new GitHub repository made with a README, say), git refuses it after homr has
 committed. The commit is kept; merge with git, then push again. Fetching prunes: after `homr remote
 <url>`, the old remote's branches don't pass for the new one's, so an upstream the new remote doesn't
-isn't on the remote (the push makes it, on the same branch, and sends what it lacks; `refresh` says
+have isn't on the remote (the push makes it, on the same branch, and sends what it lacks; `refresh` says
 there's nothing to pull: the same as a new, empty remote's), and the old remote's history isn't taken
 as already pushed: the scan covers every commit the new remote lacks. The remote a branch follows,
 and its branch there, are read from the branch's settings (`branch.<name>.remote` and `.merge`),

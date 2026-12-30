@@ -12,6 +12,9 @@ use super::shown_remote;
 pub struct RepoStatus {
     /// `None` when `HEAD` is detached.
     pub branch: Option<String>,
+    /// The branch has no commit yet (a new or freshly cloned empty
+    /// repository): there is nothing to push until one is made.
+    pub unborn: bool,
     /// `None` when the branch has no upstream.
     pub upstream: Option<Upstream>,
     pub changes: Vec<Change>,
@@ -293,6 +296,7 @@ mod tests {
     ) -> RepoStatus {
         RepoStatus {
             branch: branch.map(str::to_owned),
+            unborn: false,
             upstream: upstream.map(|(ahead, behind)| Upstream {
                 name: "origin/main".into(),
                 remote: ORIGIN.into(),

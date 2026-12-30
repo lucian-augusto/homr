@@ -749,10 +749,9 @@ fn a_corrupt_blob_is_an_error_with_git_s_reason() {
         .read_committed(&files, 10, &mut |_, _| {})
         .unwrap_err()
         .to_string();
-    assert!(
-        e.contains(&format!("can't read the blob {blob}: error: inflate")),
-        "{e}"
-    );
+    // git's reason, not just its `<id> missing`: its words may change.
+    assert!(e.contains(&format!("can't read the blob {blob}: ")), "{e}");
+    assert!(!e.ends_with(&format!("{blob} missing")), "{e}");
 }
 
 /// Finding 6: a push URL of its own would keep pushes on the old remote.
@@ -965,4 +964,69 @@ fn an_empty_remote_s_upstream_is_one_to_create() {
     let report = s.push(&PushRequest::default()).unwrap();
     assert!(report.pushed && report.committed == 1, "{report:?}");
     assert_eq!(lab.files_in(&empty), ["first"]);
+}
+
+// --- Review of #21, round 3 -----------------------------------------------------
+
+/// Finding 1: a branch following origin's `main`, with origin's fetch
+/// narrowed (a single-branch clone), pushes to `main`, not to a new branch
+/// of its own name.
+#[test]
+fn a_branch_origin_s_fetch_doesnt_cover_pushes_to_what_it_follows() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    lab.git(&repo, &["push", "-q", "origin", "main:other"]);
+    lab.git(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/other:refs/remotes/origin/other",
+        ],
+    );
+    lab.git(&repo, &["checkout", "-q", "-b", "laptop"]);
+    lab.git(&repo, &["config", "branch.laptop.remote", "origin"]);
+    lab.git(&repo, &["config", "branch.laptop.merge", "refs/heads/main"]);
+    assert_eq!(s.status().unwrap().upstream, None, "git shows none");
+    write(&repo, "c", "c");
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed, "{report:?}");
+    assert_eq!(
+        lab.git(&origin, &["branch", "--format=%(refname:short)"])
+            .trim(),
+        "main\nother",
+        "no laptop"
+    );
+    assert_eq!(lab.files_in(&origin), ["a", "b", "c"]);
+
+    // A `merge` with no remote is what git ignores too: a first push, to a
+    // branch of its own name.
+    lab.git(&repo, &["checkout", "-q", "-b", "desk"]);
+    lab.git(&repo, &["config", "branch.desk.merge", "refs/heads/main"]);
+    write(&repo, "d", "d");
+    s.push(&PushRequest::default()).unwrap();
+    assert_eq!(
+        lab.git(&origin, &["branch", "--format=%(refname:short)"])
+            .trim(),
+        "desk\nmain\nother"
+    );
+    assert_eq!(lab.files_in(&origin), ["a", "b", "c"], "main untouched");
+    assert_eq!(
+        lab.git(&repo, &["config", "branch.laptop.merge"]).trim(),
+        "refs/heads/main",
+        "still following main"
+    );
+}
+
+/// Optional: an empty clone with nothing to commit has nothing to push,
+/// rather than git's "src refspec HEAD does not match any".
+#[test]
+fn an_empty_clone_with_nothing_to_commit_pushes_nothing() {
+    let lab = Lab::new();
+    let empty = lab.bare("empty.git");
+    let copy = lab.path("copy");
+    let s = lab.service(&copy);
+    s.clone_remote(&url(&empty)).unwrap();
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(!report.pushed && report.committed == 0, "{report:?}");
 }

@@ -193,30 +193,21 @@ pub(super) fn commit() -> Vec<OsString> {
     args(["commit", "--file=-", "--cleanup=whitespace"])
 }
 
-/// To `origin` always: `HEAD` to the upstream's branch there, or, for a
-/// first push, to a branch of its name, which becomes the upstream. Never
-/// the submodules (`submodule.recurse` would push theirs, unscanned).
-pub(super) fn push(upstream_branch: Option<&str>) -> Vec<OsString> {
-    match upstream_branch {
-        Some(branch) => {
-            let mut a = args([
-                "push",
-                "--no-recurse-submodules",
-                "--end-of-options",
-                ORIGIN,
-            ]);
-            a.push(format!("HEAD:{branch}").into());
-            a
-        }
-        None => args([
-            "push",
-            "--no-recurse-submodules",
-            "--set-upstream",
-            "--end-of-options",
-            ORIGIN,
-            "HEAD",
-        ]),
+/// To `origin` always: `HEAD` to `branch` there (the one the branch
+/// follows), or, with none, to a branch of its name. With `set_upstream`,
+/// that becomes what it follows. Never the submodules
+/// (`submodule.recurse` would push theirs, unscanned).
+pub(super) fn push(branch: Option<&str>, set_upstream: bool) -> Vec<OsString> {
+    let mut a = args(["push", "--no-recurse-submodules"]);
+    if set_upstream {
+        a.push("--set-upstream".into());
     }
+    a.extend(args(["--end-of-options", ORIGIN]));
+    a.push(match branch {
+        Some(branch) => format!("HEAD:{branch}").into(),
+        None => "HEAD".into(),
+    });
+    a
 }
 
 // --- Running them --------------------------------------------------------
@@ -408,9 +399,9 @@ mod tests {
             ),
             (fetch(), vec!["origin"]),
             (fast_forward(), vec!["@{upstream}"]),
-            (push(None), vec!["origin", "HEAD"]),
+            (push(None, true), vec!["origin", "HEAD"]),
             (
-                push(Some("refs/heads/main")),
+                push(Some("refs/heads/main"), false),
                 vec!["origin", "HEAD:refs/heads/main"],
             ),
         ] {
@@ -423,11 +414,11 @@ mod tests {
             ["--no-recurse-submodules", "--origin", "origin"]
         );
         assert_eq!(
-            strings(&push(None))[1..3],
+            strings(&push(None, true))[1..3],
             ["--no-recurse-submodules", "--set-upstream"]
         );
         assert_eq!(
-            strings(&push(Some("refs/heads/main")))[1],
+            strings(&push(Some("refs/heads/main"), false))[1],
             "--no-recurse-submodules"
         );
     }
