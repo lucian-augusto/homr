@@ -25,6 +25,8 @@ struct FakeGit {
     committed: BTreeMap<(String, String), Vec<u8>>,
     /// The command that fails, and what git says.
     fails: Option<(&'static str, &'static str)>,
+    /// A push would go somewhere other than where the fetch reads.
+    pushes_elsewhere: bool,
     calls: Mutex<Vec<String>>,
     fetched_yet: Mutex<bool>,
 }
@@ -85,6 +87,10 @@ impl GitRepository for FakeGit {
             (Some(fetched), true) => fetched.clone(),
             _ => self.status.clone(),
         })
+    }
+
+    fn pushes_where_it_fetches(&self) -> Result<bool, SyncError> {
+        Ok(!self.pushes_elsewhere)
     }
 
     fn fetch(&self) -> Result<(), SyncError> {
@@ -681,4 +687,15 @@ fn nothing_is_pushed_before_the_first_commit() {
         report.pushed && report.committed == 1,
         "the first commit is"
     );
+}
+
+/// Review of #21, round 4, finding 1: a push that would go somewhere the
+/// fetch didn't read stops before anything, the fetch included.
+#[test]
+fn a_push_elsewhere_than_the_fetch_stops_first() {
+    let mut git = repo(on_main(Some((1, 0)), &[("a", ChangeKind::Modified)]));
+    git.pushes_elsewhere = true;
+    let (s, git) = service(git);
+    assert_eq!(s.push(&push(&[])), Err(SyncError::SeparatePushUrl));
+    assert!(git.actions().is_empty(), "{:?}", git.actions());
 }

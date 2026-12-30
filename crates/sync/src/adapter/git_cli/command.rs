@@ -123,6 +123,9 @@ pub(super) fn current_branch() -> Vec<OsString> {
     args(["symbolic-ref", "--quiet", "HEAD"])
 }
 
+/// Every branch, whatever `remote.origin.fetch` covers, so the prune
+/// leaves no reference to a branch `origin` no longer has (a narrowed
+/// fetch prunes only what it covers).
 pub(super) fn fetch() -> Vec<OsString> {
     args([
         "fetch",
@@ -130,7 +133,19 @@ pub(super) fn fetch() -> Vec<OsString> {
         "--no-recurse-submodules",
         "--end-of-options",
         ORIGIN,
+        "+refs/heads/*:refs/remotes/origin/*",
     ])
+}
+
+/// Where a fetch from `origin` reads (the first) and a push goes (all of
+/// them), each line a URL as git will use it, rewrites applied.
+pub(super) fn origin_urls(push: bool) -> Vec<OsString> {
+    let mut a = args(["remote", "get-url", "--all"]);
+    if push {
+        a.push("--push".into());
+    }
+    a.extend(args(["--end-of-options", ORIGIN]));
+    a
 }
 
 pub(super) fn fast_forward() -> Vec<OsString> {
@@ -357,7 +372,7 @@ mod tests {
 
     /// One fetch, for refresh and push alike (issue #20).
     #[test]
-    fn the_fetch_prunes_and_skips_submodules_from_origin_only() {
+    fn the_fetch_prunes_every_branch_and_skips_submodules_from_origin_only() {
         assert_eq!(
             strings(&fetch()),
             [
@@ -365,7 +380,8 @@ mod tests {
                 "--prune",
                 "--no-recurse-submodules",
                 "--end-of-options",
-                "origin"
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*"
             ]
         );
     }
@@ -397,7 +413,11 @@ mod tests {
                 set_remote(&url, false),
                 vec!["origin", "ssh://git@host/dots"],
             ),
-            (fetch(), vec!["origin"]),
+            (
+                fetch(),
+                vec!["origin", "+refs/heads/*:refs/remotes/origin/*"],
+            ),
+            (origin_urls(true), vec!["origin"]),
             (fast_forward(), vec!["@{upstream}"]),
             (push(None, true), vec!["origin", "HEAD"]),
             (

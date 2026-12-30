@@ -108,6 +108,16 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
                     kind,
                     unstaged: xy[1] != b'.',
                 });
+                // A rename only in the working tree (`.R`, after `git add
+                // -N`): the old file's deletion isn't staged either, and is
+                // a change of its own, or the commit would keep it.
+                if xy[1] == b'R' {
+                    status.changes.push(Change {
+                        path: git_path("status", BadName::File, from)?,
+                        kind: ChangeKind::Deleted,
+                        unstaged: true,
+                    });
+                }
             }
             Some(b'u') => {
                 let (_, file) = fields(entry, 10).ok_or_else(|| malformed("status", "conflict"))?;
@@ -223,6 +233,8 @@ mod tests {
             "old name",
             &format!("2 RM {H} R90 moved-then-edited"),
             "was",
+            &format!("2 .R {H} R100 intent-to-add"),
+            "moved away",
             "u UU N... 100644 100644 100644 100644 a b c both",
             "? new dir/untracked",
         ]);
@@ -246,6 +258,8 @@ mod tests {
                 ("now-a-link", &TypeChanged, true),
                 ("new name", &renamed("old name"), false),
                 ("moved-then-edited", &renamed("was"), true),
+                ("intent-to-add", &Added, true),
+                ("moved away", &Deleted, true),
                 ("both", &Conflicted, true),
                 ("new dir/untracked", &Untracked, true),
             ]

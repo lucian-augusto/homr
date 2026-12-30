@@ -83,6 +83,44 @@ impl Lab {
         path
     }
 
+    /// The environment with a `git` first on `PATH` that does `action`
+    /// (shell) when one of its arguments is `trigger`, then runs real git.
+    fn fake_git(&self, trigger: &str, action: &str) -> Vec<(OsString, OsString)> {
+        let real = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .env_clear()
+            .envs(self.env.iter().cloned())
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+        let bin = self.path("fake-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("git");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = '{trigger}' ]; then {action}; fi\n\
+                 done\nexec '{real}' \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut env = self.env.clone();
+        for (k, v) in &mut env {
+            if k == "PATH" {
+                let mut path = bin.clone().into_os_string();
+                path.push(":");
+                path.push(&*v);
+                *v = path;
+            }
+        }
+        env
+    }
+
     fn cli(&self, repo: &Path) -> GitCli {
         GitCli::new(repo.to_owned(), self.env.clone())
     }
@@ -1029,4 +1067,139 @@ fn an_empty_clone_with_nothing_to_commit_pushes_nothing() {
     s.clone_remote(&url(&empty)).unwrap();
     let report = s.push(&PushRequest::default()).unwrap();
     assert!(!report.pushed && report.committed == 0, "{report:?}");
+}
+
+// --- Review of #21, round 4 -----------------------------------------------------
+
+/// A repository whose `main` holds an allowed token, pushed to `origin`.
+fn with_allowed_token(lab: &Lab) -> (PathBuf, PathBuf, SyncService) {
+    let (repo, origin, s) = lab.synced();
+    write(&repo, "gh/config.yml", &format!("token: {}", token()));
+    s.push(&PushRequest {
+        message: None,
+        allow_secrets: vec!["gh/config.yml".into()],
+    })
+    .unwrap();
+    (repo, origin, s)
+}
+
+/// Finding 1: a push that would go anywhere but the one URL fetched from
+/// stops before sending: what that fetch saw says nothing of what is there.
+#[test]
+fn a_push_elsewhere_than_the_fetch_is_refused() {
+    let lab = Lab::new();
+    let (repo, origin, s) = with_allowed_token(&lab);
+    let other = lab.bare("other.git");
+    let other_s = other.to_str().unwrap();
+    let refused = |what: &str| {
+        assert_eq!(
+            s.push(&PushRequest::default()),
+            Err(SyncError::SeparatePushUrl),
+            "{what}"
+        );
+        assert!(
+            lab.git(&other, &["for-each-ref"]).is_empty(),
+            "{what}: nothing sent"
+        );
+    };
+
+    lab.git(&repo, &["config", "remote.origin.pushurl", other_s]);
+    refused("a push URL");
+    lab.git(&repo, &["config", "--unset", "remote.origin.pushurl"]);
+
+    lab.git(&repo, &["remote", "set-url", "--add", "origin", other_s]);
+    refused("a second URL");
+    lab.git(&repo, &["remote", "set-url", "--delete", "origin", other_s]);
+
+    let rewrite = format!("url.{other_s}.pushInsteadOf");
+    lab.git(&repo, &["config", &rewrite, origin.to_str().unwrap()]);
+    refused("a push-only rewrite");
+    lab.git(&repo, &["config", "--unset", &rewrite]);
+
+    write(&repo, "c", "c");
+    assert!(
+        s.push(&PushRequest::default()).unwrap().pushed,
+        "plain again"
+    );
+}
+
+/// Finding 1: with origin's fetch narrowed, a branch the old remote had
+/// isn't left behind to pass for the new one's after `homr remote`.
+#[test]
+fn a_narrowed_fetch_leaves_no_old_branch_to_hide_commits() {
+    let lab = Lab::new();
+    let (repo, _, s) = with_allowed_token(&lab);
+    lab.git(&repo, &["push", "-q", "origin", "main:laptop"]);
+    lab.git(&repo, &["fetch", "-q", "origin"]);
+    lab.git(&repo, &["remote", "set-branches", "origin", "main"]);
+    // The new remote has main from before the token.
+    let new = lab.bare("new.git");
+    lab.git(
+        &repo,
+        &[
+            "push",
+            "-q",
+            new.to_str().unwrap(),
+            "HEAD~1:refs/heads/main",
+        ],
+    );
+    s.set_remote(&url(&new)).unwrap();
+    assert!(
+        matches!(
+            s.push(&PushRequest::default()),
+            Err(SyncError::SecretsFound(_))
+        ),
+        "the token's commit is scanned again"
+    );
+    assert_eq!(lab.files_in(&new), ["a", "b"], "nothing sent");
+}
+
+/// Finding 2: git failing on the `HEAD` check isn't "no commit yet".
+#[cfg(unix)]
+#[test]
+fn a_failing_head_check_fails_the_scan() {
+    let lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    let git = GitCli::new(repo, lab.fake_git("--verify", "echo broken >&2; exit 128"));
+    let e = git.outgoing().unwrap_err().to_string();
+    assert!(e.contains("rev-parse failed: broken"), "{e}");
+}
+
+/// Finding 3: git writing a lot on stderr while it answers doesn't leave
+/// it and homr waiting on each other.
+#[cfg(unix)]
+#[test]
+fn a_chatty_cat_file_doesnt_hang() {
+    let lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    write(&repo, "f", "content");
+    lab.git(&repo, &["add", "f"]);
+    lab.git(&repo, &["commit", "-qm", "f"]);
+    let env = lab.fake_git("--batch", "head -c 1048576 /dev/zero | tr '\\0' e >&2");
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let git = GitCli::new(repo, env);
+        let files = git.outgoing().unwrap();
+        let mut read = Vec::new();
+        let result = git.read_committed(&files, 100, &mut |_, start| read.push(start.to_vec()));
+        let _ = done.send((result, read));
+    });
+    let (result, read) = finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("reading blobs hung");
+    result.unwrap();
+    assert_eq!(read, [b"content".to_vec()]);
+}
+
+/// Finding 4: a rename only in the working tree (`git add -N` the new
+/// name) commits the old file's deletion too.
+#[test]
+fn a_working_tree_rename_drops_the_old_file() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    fs::rename(repo.join("a"), repo.join("renamed")).unwrap();
+    lab.git(&repo, &["add", "-N", "renamed"]);
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed, "{report:?}");
+    assert_eq!(lab.files_in(&origin), ["b", "renamed"]);
 }

@@ -160,6 +160,10 @@ impl SyncRepository for SyncService {
         if self.git.remote()?.is_none() {
             return Err(SyncError::NoRemote);
         }
+        // The scan leaves out what the fetch saw: a push must go there.
+        if !self.git.pushes_where_it_fetches()? {
+            return Err(SyncError::SeparatePushUrl);
+        }
         // Always, a first push too: fresh counts (a push behind its
         // upstream would be refused after the commit is made), and the old
         // remote's branches pruned after `homr remote <url>`, so they don't

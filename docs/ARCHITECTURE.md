@@ -325,8 +325,8 @@ puts URLs, paths and revisions after `--end-of-options`:
 | `homr clone <url>` | `git clone --no-recurse-submodules --origin origin <url> <path>` (whatever `clone.defaultRemoteName` says) |
 | `homr remote [<url>]` | `git config --get remote.origin.url` / `git remote add|set-url origin <url>`, refused while `remote.origin.pushurl` is set |
 | `homr status` | `git --no-optional-locks status --porcelain=v2 --branch -z --untracked-files=all --ignore-submodules=dirty`, and `git config --get branch.<name>.remote` for the remote the branch follows |
-| `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin` → status → `git merge --ff-only @{upstream}` |
-| `homr push` | `git fetch --prune --no-recurse-submodules origin` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --set-upstream origin HEAD` for a first push (`HEAD:<its branch>` if the branch already follows one on `origin` that `origin`'s fetch doesn't cover, as after a single-branch clone); nothing before the first commit |
+| `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*'` → status → `git merge --ff-only @{upstream}` |
+| `homr push` | `git remote get-url --all [--push] origin` (one URL, the same for both) → `git fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*'` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --set-upstream origin HEAD` for a first push (`HEAD:<its branch>` if the branch already follows one on `origin` that `origin`'s fetch doesn't cover, as after a single-branch clone); nothing before the first commit |
 
 The commits a push would send are those on no `origin` branch (`git rev-list HEAD --not
 --remotes=origin`). Their files come from one `git diff-tree --stdin -r -z --no-renames -m --root`
@@ -335,7 +335,20 @@ deletions left out), and their contents from one `git cat-file --batch`, read as
 first 64 KiB of each file is kept, however large it is, and each is scanned as it comes, then let
 go; a blob several files share is read once. Only regular files are read: a link or a submodule has
 no content of its own. A blob git can't find stops the push. Submodules are never pushed (whatever
-`submodule.recurse` or `push.recurseSubmodules` say): their commits aren't scanned.
+`submodule.recurse` or `push.recurseSubmodules` say): their commits aren't scanned. So homr can
+publish a pointer to a submodule commit that exists only on this machine, which another machine then
+can't check out: push the submodule itself with git first.
+
+Leaving out the commits on `origin`'s branches is only sound if those references say what the push's
+destination holds, so two things make sure of it. The fetch names every branch
+(`+refs/heads/*:refs/remotes/origin/*`) whatever `remote.origin.fetch` covers, so its prune leaves no
+reference to a branch `origin` no longer has (a narrowed fetch, `git remote set-branches`, prunes only
+what it covers). And a push must go to exactly the one URL the fetch reads (`git remote get-url --all`
+and `--push --all` give the same, single URL): a push URL of its own (`remote.origin.pushurl`), a
+second `remote.origin.url` (a fetch reads only the first, a push goes to all) or a push-only rewrite
+(`url.<base>.pushInsteadOf`) stops it before the fetch.
+
+A `pre-commit` hook runs after the scan: one that stages files adds content homr never saw.
 
 Fetch and fast-forward are two steps rather than `git pull --ff-only`, so homr checks the fresh
 ahead/behind counts in between and says plainly when the branches have diverged. What needs no
@@ -351,7 +364,8 @@ as already pushed: the scan covers every commit the new remote lacks. The remote
 and its branch there, are read from the branch's settings (`branch.<name>.remote` and `.merge`),
 which hold them before its first commit, after its upstream is gone, and where git shows no upstream
 at all (a URL, a remote whose fetch doesn't cover the branch): any remote but `origin` blocks. `homr remote <url>` is refused while `origin` has a push URL of its own
-(`remote.origin.pushurl`): `git remote set-url` would leave pushes going to the old remote. Only the paths the scan
+(`remote.origin.pushurl`): `git remote set-url` would leave pushes going to the old remote. A rename only in the working tree (`.R`, after `git add -N` of the new name) is the new
+file and the old one's deletion, both staged. Only the paths the scan
 saw are staged, and of them only those with a part in the working tree not yet staged: what git
 staged itself (`git mv`, `git rm`, `git rm --cached`) is committed as it is, and git isn't handed a
 path it no longer has. A file created during the scan isn't swept in unscanned; one edited during it

@@ -30,9 +30,16 @@ pub trait GitRepository: Send + Sync {
     /// still named.
     fn status(&self) -> Result<RepoStatus, SyncError>;
 
-    /// Fetch from `origin`, changing no branch, and prune the references
-    /// to what it no longer has: after `homr remote <url>` the old
-    /// remote's branches don't pass for the new one's.
+    /// Whether a push to `origin` goes to exactly the one URL it fetches
+    /// from: no push URL of its own, no second URL, no push-only rewrite.
+    /// The scan leaves out what the fetch saw there, so a push anywhere
+    /// else could send commits nobody scanned.
+    fn pushes_where_it_fetches(&self) -> Result<bool, SyncError>;
+    /// Fetch every branch from `origin`, changing no local branch, and
+    /// prune the references to what it no longer has, whatever the
+    /// configured fetch covers: afterwards `origin`'s references are what it
+    /// holds, so after `homr remote <url>` the old remote's branches don't
+    /// pass for the new one's.
     fn fetch(&self) -> Result<(), SyncError>;
 
     /// Move the branch to its upstream, only if that is a fast-forward.

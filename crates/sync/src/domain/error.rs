@@ -37,11 +37,14 @@ pub enum SyncError {
         .name.fix()
     )]
     NotUtf8 { name: BadName, path: String },
-    /// `origin` has a push URL of its own (`remote.origin.pushurl`):
-    /// changing its URL alone would leave pushes going to the old one.
+    /// A push to `origin` would go somewhere other than the one URL homr
+    /// fetches from (`remote.origin.pushurl`, a second `remote.origin.url`,
+    /// `url.<base>.pushInsteadOf`): the scan leaves out what the fetch saw,
+    /// so commits nobody scanned could go there.
     #[error(
-        "origin pushes to a URL of its own (remote.origin.pushurl): change or remove it with \
-         git, then set the remote again"
+        "origin pushes somewhere other than where it fetches from (remote.origin.pushurl, a \
+         second remote.origin.url, or url.<base>.pushInsteadOf): homr scans against what it \
+         fetched, so remove that with git, then try again"
     )]
     SeparatePushUrl,
     /// git refused or failed; `detail` is what it said, filtered.

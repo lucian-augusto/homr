@@ -181,6 +181,19 @@ impl GitRepository for GitCli {
         })
     }
 
+    fn pushes_where_it_fetches(&self) -> Result<bool, SyncError> {
+        let lines = |out: Vec<u8>| -> Vec<String> {
+            String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let fetch = lines(self.run("remote", &command::origin_urls(false))?);
+        let push = lines(self.run("remote", &command::origin_urls(true))?);
+        // A fetch reads only the first URL; a push goes to every push URL.
+        Ok(fetch.len() == 1 && push == fetch)
+    }
+
     fn fetch(&self) -> Result<(), SyncError> {
         self.run("fetch", &command::fetch()).map(drop)
     }
@@ -218,8 +231,12 @@ impl GitRepository for GitCli {
             self.git.command(true, &command::has_head()),
             None,
         )?;
-        if !head.status.success() {
-            return Ok(Vec::new()); // No commit yet.
+        // Exit 1 is "no commit yet"; anything else is git failing, and the
+        // scan must not pass for done.
+        match head.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(Vec::new()),
+            _ => return Err(command::failed("rev-parse", &head)),
         }
         let commits = self.run("rev-list", &command::outgoing_commits())?;
         if commits.iter().all(u8::is_ascii_whitespace) {
@@ -291,6 +308,9 @@ impl GitRepository for GitCli {
     }
 }
 
+/// How much of `cat-file`'s stderr is kept for an error.
+const STDERR_KEPT: u64 = 64 * 1024;
+
 /// Each blob id once, in order, and the files (by index) that hold it.
 fn unique_blobs(files: &[CommittedFile]) -> (Vec<&str>, Vec<Vec<usize>>) {
     let mut blobs: Vec<&str> = Vec::new();
@@ -332,6 +352,18 @@ impl GitCli {
         let mut child = cmd
             .spawn()
             .map_err(|e| SyncError::git(ACTION, &format!("couldn't run git: {e}")))?;
+        // stderr is read as git writes it, or a full pipe would leave git
+        // waiting on homr while homr waits on stdout; only its start is
+        // kept, for the error.
+        let errors = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut kept = Vec::new();
+                let mut stderr = stderr;
+                let _ = (&mut stderr).take(STDERR_KEPT).read_to_end(&mut kept);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                kept
+            })
+        });
         let input: Vec<u8> = blobs
             .iter()
             .flat_map(|b| format!("{b}\n").into_bytes())
@@ -374,10 +406,16 @@ impl GitCli {
         if !matches!(read, Ok(None)) {
             let _ = child.kill();
         }
-        let output = child.wait_with_output().map_err(broken)?;
+        let status = child.wait().map_err(broken)?;
         if let Some(writer) = writer {
             let _ = writer.join();
         }
+        let stderr = errors.and_then(|e| e.join().ok()).unwrap_or_default();
+        let output = std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        };
         if let Some((blob, header)) = read? {
             // git's reason if it gave one (a corrupt object), else its
             // header (`<id> missing`), else that it stopped.
