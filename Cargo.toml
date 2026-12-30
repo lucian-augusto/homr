@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "crates/shared/kernel",
     "crates/packages",
+    "crates/sync",
     "crates/app",
 ]
 
@@ -17,6 +18,7 @@ license = "MIT OR Apache-2.0"
 # internal modules
 homr-kernel = { path = "crates/shared/kernel" }
 homr-packages = { path = "crates/packages" }
+homr-sync = { path = "crates/sync" }
 
 # third party
 # Only in the app crate (the binary's errors).
