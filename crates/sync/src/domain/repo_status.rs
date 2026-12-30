@@ -180,7 +180,7 @@ impl PushBlocked {
                 text::plain(path.trim_end_matches('/'))
             ),
             Self::Behind { ahead: 0, behind } => format!(
-                "the upstream has {} this branch doesn't: refresh first (homr refresh)",
+                "the upstream has {} this branch doesn't: pull first (git pull --ff-only)",
                 count(*behind as usize, "commit")
             ),
             Self::Behind { ahead, behind } => format!(
@@ -460,7 +460,7 @@ mod tests {
                 behind: 1
             }
             .describe(),
-            "the upstream has 1 commit this branch doesn't: refresh first (homr refresh)"
+            "the upstream has 1 commit this branch doesn't: pull first (git pull --ff-only)"
         );
         assert_eq!(
             PushBlocked::Behind {

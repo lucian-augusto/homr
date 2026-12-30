@@ -150,7 +150,7 @@ fn init_remote_push_and_status() {
     assert!(
         ran.out.ends_with(
             "\nRepository ~/dotfiles, on main\n  no remote yet (homr remote <url>)\n  \
-             no commit yet\n  2 changes to commit (homr push):\n    new       homr.toml\n    \
+             no commit yet\n  2 changes to commit:\n    new       homr.toml\n    \
              new       kitty/kitty.conf\n"
         ),
         "{}",
@@ -517,4 +517,216 @@ fn a_lost_remote_report_fails_only_when_it_was_the_result() {
     let (code, err) = run(&["remote"]);
     assert_eq!(code, EXIT_FAILED, "{err}");
     assert!(err.contains("the report couldn't be printed"), "{err}");
+}
+
+// --- Review of #23 --------------------------------------------------------------
+
+/// A repository in `~/dotfiles` pushed to a new bare `origin.git`.
+fn pushed(h: &Home) -> String {
+    let origin = h.bare("origin.git");
+    h.run(&["init"]);
+    h.run(&["remote", &origin]);
+    assert_eq!(h.run(&["push"]).code, EXIT_OK);
+    origin
+}
+
+/// Finding 1: one path holding two kinds of secret in two commits names
+/// both, each with its commit, before and after it is let through.
+#[test]
+fn every_kind_of_secret_in_a_file_is_named() {
+    let h = Home::new();
+    pushed(&h);
+    let repo = h.at("dotfiles");
+    let mut ids = Vec::new();
+    for text in [
+        format!("token: {}", token()),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk=\n".to_owned(),
+    ] {
+        h.write("dotfiles/notes.txt", &text);
+        h.git(&repo, &["add", "."]);
+        h.git(&repo, &["commit", "-qm", "notes"]);
+        ids.push(h.git(&repo, &["rev-parse", "HEAD"])[..12].to_owned());
+    }
+    let ran = h.run(&["push"]);
+    assert_eq!(ran.code, EXIT_FAILED, "{ran:?}");
+    let lines: Vec<&str> = ran.err.lines().collect();
+    assert_eq!(
+        lines[..3],
+        [
+            "homr: error: nothing was committed or pushed: 1 file looks like a secret:",
+            &format!("  notes.txt: it holds a private key (in commit {})", ids[1]),
+            &format!(
+                "  notes.txt: it holds what looks like a GitHub token (in commit {})",
+                ids[0]
+            ),
+        ]
+    );
+
+    let ran = h.run(&["push", "--allow-secret", "notes.txt"]);
+    assert_eq!(ran.code, EXIT_OK, "{ran:?}");
+    assert!(
+        ran.err.contains("although it holds a private key"),
+        "{}",
+        ran.err
+    );
+    assert!(
+        ran.err
+            .contains("although it holds what looks like a GitHub token")
+    );
+}
+
+/// Finding 2: `$HOME` itself, and a path through `..`, are saved so
+/// that homr reads them back, and the `..` one survives its folder going.
+#[test]
+fn the_config_written_reads_back() {
+    let h = Home::new();
+    // As a shell passes `--repo ~`: the path itself.
+    let ran = h.run(&["--repo", h.home().to_str().unwrap(), "init"]);
+    assert_eq!(ran.code, EXIT_OK, "{ran:?}");
+    assert_eq!(
+        fs::read_to_string(h.at(".config/homr/config.toml")).unwrap(),
+        "# homr's settings\nrepo = \"~\"\n"
+    );
+    let ran = h.run(&["remote"]);
+    assert_eq!(
+        (ran.code, ran.out.as_str()),
+        (EXIT_OK, "No remote yet: set one with homr remote <url>.\n")
+    );
+
+    let h = Home::new();
+    fs::create_dir(h.at("work")).unwrap();
+    let ran = h.run(&["--repo", "work/../dots", "init"]);
+    assert_eq!(ran.code, EXIT_OK, "{ran:?}");
+    assert_eq!(
+        fs::read_to_string(h.at(".config/homr/config.toml")).unwrap(),
+        "# homr's settings\nrepo = \"~/dots\"\n"
+    );
+    fs::remove_dir(h.at("work")).unwrap();
+    assert_eq!(h.run(&["remote"]).code, EXIT_OK, "still found");
+}
+
+/// Finding 3: behind, the advice is git's own pull; with a push blocked,
+/// no `homr push` is offered.
+#[test]
+fn status_advises_only_what_can_work() {
+    let h = Home::new();
+    let origin = pushed(&h);
+    // Another machine pushes; this one fetches, and edits.
+    let other = h.base.join("other");
+    h.git(&h.base, &["clone", "-q", &origin, other.to_str().unwrap()]);
+    fs::write(other.join("new"), "x").unwrap();
+    h.git(&other, &["add", "new"]);
+    h.git(&other, &["commit", "-qm", "new"]);
+    h.git(&other, &["push", "-q"]);
+    h.git(&h.at("dotfiles"), &["fetch", "-q"]);
+    h.write("dotfiles/kitty/kitty.conf", "x");
+    let ran = h.run(&["status"]);
+    assert!(
+        ran.out.contains(
+            "  1 commit to pull from origin/main (git pull --ff-only), as of the last fetch\n  \
+             1 change to commit:\n"
+        ),
+        "{}",
+        ran.out
+    );
+    assert!(!ran.out.contains("homr refresh") && !ran.out.contains("homr push"));
+
+    // Detached, with changes: no push offered either.
+    h.git(&h.at("dotfiles"), &["checkout", "-q", "--detach"]);
+    let ran = h.run(&["status"]);
+    assert!(
+        ran.out.contains("HEAD is detached") && ran.out.contains("  1 change to commit:\n"),
+        "{}",
+        ran.out
+    );
+
+    // Pushable: offered.
+    h.git(&h.at("dotfiles"), &["checkout", "-q", "main"]);
+    h.git(&h.at("dotfiles"), &["merge", "-q", "--ff-only"]);
+    let ran = h.run(&["status"]);
+    assert!(
+        ran.out.contains("  1 change to commit (homr push):\n"),
+        "{}",
+        ran.out
+    );
+}
+
+/// Finding 3: a remote that couldn't be read is warned about, not said to
+/// be missing.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_remote_isnt_called_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new();
+    pushed(&h);
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    let bin = h.base.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = bin.join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = remote.origin.url ]; then \
+             echo broken >&2; exit 3; fi\ndone\nexec '{real}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // As the git adapter's tests do: run it once, past "Text file busy".
+    for _ in 0..100 {
+        match Command::new(&script).arg("--version").output() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => break,
+        }
+    }
+    let mut env = h.env();
+    for (k, v) in &mut env.vars {
+        if k == "PATH" {
+            let mut path = bin.clone().into_os_string();
+            path.push(":");
+            path.push(&*v);
+            *v = path;
+        }
+    }
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = homr::run(["homr", "status"], &env, &mut out, &mut err);
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert_eq!(code, EXIT_OK, "{out}{err}");
+    assert!(err.contains("the repository's remote is unknown"), "{err}");
+    assert!(
+        !out.contains("no remote yet") && !out.contains("origin:"),
+        "{out}"
+    );
+}
+
+/// Finding 4: past 20 changes, the rest are counted.
+#[test]
+fn many_changes_are_counted_past_twenty() {
+    let h = Home::new();
+    pushed(&h);
+    for i in 0..21 {
+        h.write(&format!("dotfiles/many/f{i:02}"), "x");
+    }
+    let ran = h.run(&["status"]);
+    assert!(
+        ran.out.contains("  21 changes to commit (homr push):\n"),
+        "{}",
+        ran.out
+    );
+    assert!(
+        ran.out
+            .contains("    new       many/f19\n    … and 1 more\n"),
+        "{}",
+        ran.out
+    );
+    assert!(!ran.out.contains("many/f20"), "{}", ran.out);
 }

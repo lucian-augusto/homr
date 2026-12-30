@@ -176,11 +176,10 @@ fn push_report(services: &Services, report: &PushReport, io: &mut Io) -> anyhow:
     } else {
         say!(io, "Nothing to push.");
     }
-    for (path, commits) in by_path(&report.let_through) {
+    for ((path, kind), seen) in by_path(&report.let_through) {
         io.warn(&format!(
-            "pushed {path} although {} (--allow-secret){}",
-            commits.kind,
-            commits.where_()
+            "pushed {path} although {kind} (--allow-secret){}",
+            seen.where_()
         ));
     }
     for path in &report.unused_allowances {
@@ -194,16 +193,21 @@ fn push_report(services: &Services, report: &PushReport, io: &mut Io) -> anyhow:
 /// Why a push stopped: each file, what it looks like, and where.
 fn secrets_found(findings: &[Finding], io: &mut Io) {
     let found = by_path(findings);
+    let files = found
+        .keys()
+        .map(|(path, _)| path)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     io.err_line(&format!(
         "homr: error: nothing was committed or pushed: {}:",
-        if found.len() == 1 {
+        if files == 1 {
             "1 file looks like a secret".to_owned()
         } else {
-            format!("{} files look like secrets", found.len())
+            format!("{files} files look like secrets")
         }
     ));
-    for (path, seen) in &found {
-        io.err_line(&format!("  {path}: {}{}", seen.kind, seen.where_()));
+    for ((path, kind), seen) in &found {
+        io.err_line(&format!("  {path}: {kind}{}", seen.where_()));
     }
     io.err_line(
         "Take each out (one in a commit not pushed yet has to come out of that commit too: \
@@ -213,7 +217,6 @@ fn secrets_found(findings: &[Finding], io: &mut Io) {
 
 /// Where a file that looks like a secret is.
 struct Seen {
-    kind: &'static str,
     /// Commits not pushed yet that hold it, shortened.
     commits: Vec<String>,
     /// It is also among the changes not yet committed.
@@ -242,16 +245,18 @@ impl Seen {
     }
 }
 
-/// Findings by path (filtered), every commit kept: one `--allow-secret`
-/// covers them all.
-fn by_path(findings: &[Finding]) -> BTreeMap<String, Seen> {
-    let mut found: BTreeMap<String, Seen> = BTreeMap::new();
+/// Findings by path (filtered) and kind, every commit kept: one
+/// `--allow-secret` covers a path, so each kind it holds is said, with
+/// where, and none hides behind another.
+fn by_path(findings: &[Finding]) -> BTreeMap<(String, &'static str), Seen> {
+    let mut found: BTreeMap<(String, &'static str), Seen> = BTreeMap::new();
     for f in findings {
-        let seen = found.entry(f.display()).or_insert_with(|| Seen {
-            kind: f.kind.describe(),
-            commits: Vec::new(),
-            uncommitted: false,
-        });
+        let seen = found
+            .entry((f.display(), f.kind.describe()))
+            .or_insert_with(|| Seen {
+                commits: Vec::new(),
+                uncommitted: false,
+            });
         match &f.commit {
             // git's hex: shortened as git shows it.
             Some(commit) => seen.commits.push(commit.chars().take(12).collect()),
@@ -280,21 +285,27 @@ pub fn repository(services: &Services, io: &mut Io) {
         }
     };
     say!(io, "Repository {repo}, on {}", status.branch_display());
+    // `None` when it couldn't be read: then nothing is said of it, rather
+    // than "no remote".
     let remote = match services.sync.remote() {
-        Ok(remote) => remote,
+        Ok(remote) => Some(remote),
         Err(e) => {
             io.warn(&format!("the repository's remote is unknown: {e}"));
             None
         }
     };
     match &remote {
-        Some(url) => say!(io, "  origin: {url}"),
-        None => say!(io, "  no remote yet (homr remote <url>)"),
+        Some(Some(url)) => say!(io, "  origin: {url}"),
+        Some(None) => say!(io, "  no remote yet (homr remote <url>)"),
+        None => {}
     }
-    if let Some(line) = sync_line(&status, remote.is_some()) {
+    let has_remote = matches!(remote, Some(Some(_)));
+    if let Some(line) = sync_line(&status, has_remote) {
         say!(io, "  {line}");
     }
-    changes(&status, io);
+    // `homr push` is offered only when it could go ahead.
+    let pushable = has_remote && status.push_blocked().is_none();
+    changes(&status, pushable, io);
 }
 
 /// How the branch stands against what it follows. Counts only when they
@@ -323,7 +334,7 @@ fn sync_line(status: &RepoStatus, has_remote: bool) -> Option<String> {
         (0, 0) => format!("up to date with {name}"),
         (ahead, 0) => format!("{} to push to {name}", count(ahead as usize, "commit")),
         (0, behind) => format!(
-            "{} to pull from {name} (homr refresh)",
+            "{} to pull from {name} (git pull --ff-only)",
             count(behind as usize, "commit")
         ),
         (ahead, behind) => format!(
@@ -336,7 +347,7 @@ fn sync_line(status: &RepoStatus, has_remote: bool) -> Option<String> {
 }
 
 /// The changes a push would commit, named up to [`MAX_LISTED`].
-fn changes(status: &RepoStatus, io: &mut Io) {
+fn changes(status: &RepoStatus, pushable: bool, io: &mut Io) {
     if status.changes.is_empty() {
         say!(io, "  nothing to commit");
         return;
@@ -353,9 +364,10 @@ fn changes(status: &RepoStatus, io: &mut Io) {
             count(conflicted, "file")
         );
     }
+    let hint = if pushable { " (homr push)" } else { "" };
     say!(
         io,
-        "  {} to commit (homr push):",
+        "  {} to commit{hint}:",
         count(status.changes.len(), "change")
     );
     for change in status.changes.iter().take(MAX_LISTED) {
@@ -375,5 +387,117 @@ fn changes(status: &RepoStatus, io: &mut Io) {
     }
     if status.changes.len() > MAX_LISTED {
         say!(io, "    … and {} more", status.changes.len() - MAX_LISTED);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use homr_sync::domain::{SecretKind, Upstream};
+
+    use super::*;
+
+    fn on(branch: Option<&str>, upstream: Option<(&str, u32, u32, bool)>) -> RepoStatus {
+        RepoStatus {
+            branch: branch.map(str::to_owned),
+            unborn: false,
+            upstream: upstream.map(|(remote, ahead, behind, gone)| Upstream {
+                name: format!("{remote}/main"),
+                remote: remote.into(),
+                ahead,
+                behind,
+                gone,
+            }),
+            changes: Vec::new(),
+        }
+    }
+
+    /// Review of #23, finding 4: every way a branch can stand.
+    #[test]
+    fn how_a_branch_stands() {
+        let fresh = ", as of the last fetch";
+        let mut unborn = on(Some("main"), None);
+        unborn.unborn = true;
+        let cases: Vec<(RepoStatus, bool, Option<String>)> = vec![
+            (
+                on(None, Some(("origin", 1, 0, false))),
+                true,
+                Some("HEAD is detached: check out a branch to push or refresh".into()),
+            ),
+            (unborn, true, Some("no commit yet".into())),
+            (
+                on(Some("main"), None),
+                true,
+                Some("no upstream yet: homr push sets one".into()),
+            ),
+            (on(Some("main"), None), false, None),
+            (
+                on(Some("main"), Some(("https://me:pw@host/x", 3, 0, false))),
+                true,
+                Some(
+                    "follows https://***@host/x, not origin: homr won't push or refresh it".into(),
+                ),
+            ),
+            (
+                on(Some("main"), Some(("origin", 0, 0, true))),
+                true,
+                Some("origin/main isn't on the remote: homr push creates it".into()),
+            ),
+            (
+                on(Some("main"), Some(("origin", 0, 0, false))),
+                true,
+                Some(format!("up to date with origin/main{fresh}")),
+            ),
+            (
+                on(Some("main"), Some(("origin", 2, 0, false))),
+                true,
+                Some(format!("2 commits to push to origin/main{fresh}")),
+            ),
+            (
+                on(Some("main"), Some(("origin", 0, 1, false))),
+                true,
+                Some(format!(
+                    "1 commit to pull from origin/main (git pull --ff-only){fresh}"
+                )),
+            ),
+            (
+                on(Some("main"), Some(("origin", 2, 3, false))),
+                true,
+                Some(format!(
+                    "diverged from origin/main: 2 commits here, 3 there; merge or rebase with \
+                     git{fresh}"
+                )),
+            ),
+        ];
+        for (status, has_remote, want) in cases {
+            assert_eq!(sync_line(&status, has_remote), want, "{status:?}");
+        }
+    }
+
+    /// Review of #23, finding 1: one path, two kinds in two commits: each
+    /// is said, with its own commit.
+    #[test]
+    fn each_kind_a_path_holds_is_kept_apart() {
+        let at = |kind, commit: Option<&str>| Finding {
+            path: "notes.txt".into(),
+            kind,
+            commit: commit.map(str::to_owned),
+        };
+        let found = by_path(&[
+            at(SecretKind::GitHubToken, Some("aaaaaaaaaaaaaaaa")),
+            at(SecretKind::PrivateKey, Some("bbbbbbbbbbbbbbbb")),
+            at(SecretKind::PrivateKey, None),
+        ]);
+        let said: Vec<String> = found
+            .iter()
+            .map(|((path, kind), seen)| format!("{path}: {kind}{}", seen.where_()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "notes.txt: it holds a private key (in commit bbbbbbbbbbbb, and not yet \
+                 committed)",
+                "notes.txt: it holds what looks like a GitHub token (in commit aaaaaaaaaaaa)",
+            ]
+        );
     }
 }

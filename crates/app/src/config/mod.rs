@@ -182,8 +182,13 @@ pub enum Pointed {
 /// Make `repo` the one homr uses: write a `config.toml` that names it,
 /// if there is none and it isn't the default already.
 pub fn point_at(repo: &Path, env: &Env) -> anyhow::Result<Pointed> {
-    let home = env.home()?;
-    if Config::load(env)?.repo == repo {
+    // Real paths, as `init` and `clone` leave the repository there: `..`
+    // resolved (`~/work/../dots` breaks once `work` goes) and links
+    // followed, `$HOME`'s included.
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = &real(env.home()?);
+    let repo = &real(repo);
+    if real(&Config::load(env)?.repo) == *repo {
         return Ok(Pointed::Already);
     }
     let Some(text) = repo.to_str() else {
