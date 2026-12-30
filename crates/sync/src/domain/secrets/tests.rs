@@ -156,10 +156,12 @@ fn allowed_findings_go_through_by_exact_path() {
         Finding {
             path: "ssh/id_rsa".into(),
             kind: SecretKind::Name("x"),
+            commit: None,
         },
         Finding {
             path: "app/.env".into(),
             kind: SecretKind::Name("y"),
+            commit: None,
         },
     ];
     let left = unallowed(&findings, &["app/.env", "ssh/id_rsa.pub"]);
@@ -172,6 +174,7 @@ fn a_finding_prints_filtered_and_says_why() {
     let f = Finding {
         path: "a\u{1b}[2J/.env".into(),
         kind: scan_name(".env").unwrap(),
+        commit: None,
     };
     assert_eq!(f.display(), "a[2J/.env");
     assert!(f.kind.describe().contains("environment file"));

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::domain::{
     ChangeKind, CommitMessage, Finding, Initialized, MAX_SCAN, Pulled, PushReport, PushRequest,
-    RemoteUrl, RepoStatus, SyncError, scan_content, scan_name, shown_remote,
+    RemoteUrl, RepoStatus, SecretKind, SyncError, scan_content, scan_name, shown_remote,
 };
 use crate::port::inbound::SyncRepository;
 use crate::port::outbound::GitRepository;
@@ -37,43 +37,61 @@ impl SyncService {
         }
     }
 
-    /// What the changes hold that looks like a secret: by name, else by
-    /// content. Deleted files hold nothing any more.
+    /// What a push would send that looks like a secret: in the changes
+    /// not yet committed, then in the commits not yet pushed. By name, else
+    /// by content; a deleted file holds nothing any more.
     fn scan(&self, status: &RepoStatus) -> Result<Vec<Finding>, SyncError> {
         let mut findings = Vec::new();
         for change in &status.changes {
             if change.kind == ChangeKind::Deleted {
                 continue;
             }
-            let kind = match scan_name(&change.path) {
-                Some(kind) => Some(kind),
-                None => self
-                    .git
-                    .read_start(&change.path, MAX_SCAN)?
-                    .and_then(|start| scan_content(&start)),
-            };
+            let kind =
+                self.scan_one(&change.path, || self.git.read_start(&change.path, MAX_SCAN))?;
             if let Some(kind) = kind {
                 findings.push(Finding {
                     path: change.path.clone(),
                     kind,
+                    commit: None,
+                });
+            }
+        }
+        for file in self.git.outgoing()? {
+            let kind = self.scan_one(&file.path, || self.git.read_committed(&file, MAX_SCAN))?;
+            if let Some(kind) = kind {
+                findings.push(Finding {
+                    path: file.path,
+                    kind,
+                    commit: Some(file.commit),
                 });
             }
         }
         Ok(findings)
     }
+
+    /// `path`'s name, else what `read` gives of its content.
+    fn scan_one(
+        &self,
+        path: &str,
+        read: impl FnOnce() -> Result<Option<Vec<u8>>, SyncError>,
+    ) -> Result<Option<SecretKind>, SyncError> {
+        Ok(match scan_name(path) {
+            Some(kind) => Some(kind),
+            None => read()?.and_then(|start| scan_content(&start)),
+        })
+    }
 }
 
-/// Every path a commit of `status`'s changes touches: a rename's old path
-/// too, so its deletion is staged.
+/// The paths a commit of `status`'s changes still needs staged: those with
+/// a part in the working tree. What git staged itself is in already, and
+/// git would refuse a path it no longer has (`git mv`'s old one).
 fn paths_to_stage(status: &RepoStatus) -> Vec<String> {
-    let mut paths = Vec::new();
-    for change in &status.changes {
-        if let ChangeKind::Renamed { from } = &change.kind {
-            paths.push(from.clone());
-        }
-        paths.push(change.path.clone());
-    }
-    paths
+    status
+        .changes
+        .iter()
+        .filter(|c| c.unstaged)
+        .map(|c| c.path.clone())
+        .collect()
 }
 
 impl SyncRepository for SyncService {
@@ -159,7 +177,10 @@ impl SyncRepository for SyncService {
 
         let committed = status.changes.len();
         if committed > 0 {
-            self.git.stage(&paths_to_stage(&status))?;
+            let paths = paths_to_stage(&status);
+            if !paths.is_empty() {
+                self.git.stage(&paths)?;
+            }
             let message = match &request.message {
                 Some(message) => message.clone(),
                 None => CommitMessage::new(DEFAULT_MESSAGE)?,

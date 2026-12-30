@@ -37,6 +37,10 @@ pub struct Change {
     /// Below the repository, as git gave it.
     pub path: String,
     pub kind: ChangeKind,
+    /// Whether the working tree holds a part of it not yet staged (an
+    /// untracked file does). What git staged itself (`git mv`, `git rm`,
+    /// `git rm --cached`) has none: it is committed as it is.
+    pub unstaged: bool,
 }
 
 impl Change {
@@ -67,6 +71,15 @@ pub enum ChangeKind {
     Untracked,
     /// A merge left it unresolved.
     Conflicted,
+}
+
+/// A file a commit not yet pushed adds or changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedFile {
+    /// The commit, as git names it (its id).
+    pub commit: String,
+    /// Below the repository, as git gave it.
+    pub path: String,
 }
 
 /// Why a fast-forward pull (fetch, then `merge --ff-only`) can't go ahead.
@@ -158,9 +171,6 @@ impl RepoStatus {
         self.changes.is_empty()
     }
 
-    /// Whether a fast-forward pull can go ahead, and if not, why. Changes
-    /// not yet committed don't stop it: git refuses only if the pull would
-    /// overwrite them, and says which.
     /// Whether a push can go ahead: conflicts first, then a detached
     /// `HEAD`, then an upstream with commits this branch lacks. No upstream
     /// is fine: the push sets one.
@@ -185,6 +195,9 @@ impl RepoStatus {
         }
     }
 
+    /// Whether a fast-forward pull can go ahead, and if not, why. Changes
+    /// not yet committed don't stop it: git refuses only if the pull would
+    /// overwrite them, and says which.
     pub fn pull_blocked(&self) -> Option<PullBlocked> {
         let conflicted = self
             .changes
@@ -230,6 +243,7 @@ mod tests {
                 .map(|(i, kind)| Change {
                     path: format!("f{i}"),
                     kind: kind.clone(),
+                    unstaged: true,
                 })
                 .collect(),
         }

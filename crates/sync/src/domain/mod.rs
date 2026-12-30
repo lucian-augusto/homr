@@ -12,6 +12,8 @@ mod secrets;
 pub use commit_message::CommitMessage;
 pub use error::{SyncError, shown_remote};
 pub use remote_url::{RemoteKind, RemoteUrl};
-pub use repo_status::{Change, ChangeKind, PullBlocked, PushBlocked, RepoStatus, Upstream};
+pub use repo_status::{
+    Change, ChangeKind, CommittedFile, PullBlocked, PushBlocked, RepoStatus, Upstream,
+};
 pub use report::{Initialized, Pulled, PushReport, PushRequest};
 pub use secrets::{Finding, MAX_SCAN, SecretKind, scan_content, scan_name, unallowed};

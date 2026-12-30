@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::*;
-use crate::domain::{Change, PullBlocked, PushBlocked, SecretKind, Upstream};
+use crate::domain::{Change, CommittedFile, PullBlocked, PushBlocked, SecretKind, Upstream};
 
 // --- Fake -------------------------------------------------------------------
 
@@ -18,6 +18,9 @@ struct FakeGit {
     /// What a fetch brings: `status` from then on.
     fetched: Option<RepoStatus>,
     files: BTreeMap<String, Vec<u8>>,
+    /// Files the commits a push would send add or change, and their content.
+    outgoing: Vec<CommittedFile>,
+    committed: BTreeMap<(String, String), Vec<u8>>,
     /// The command that fails, and what git says.
     fails: Option<(&'static str, &'static str)>,
     calls: Mutex<Vec<String>>,
@@ -45,7 +48,7 @@ impl FakeGit {
     fn actions(&self) -> Vec<String> {
         self.calls()
             .into_iter()
-            .filter(|c| !["is_repository", "remote", "status"].contains(&c.as_str()))
+            .filter(|c| !["is_repository", "remote", "status", "outgoing"].contains(&c.as_str()))
             .filter(|c| !c.starts_with("read "))
             .collect()
     }
@@ -97,6 +100,23 @@ impl GitRepository for FakeGit {
         Ok(self.files.get(path).map(|c| c[..c.len().min(max)].to_vec()))
     }
 
+    fn outgoing(&self) -> Result<Vec<CommittedFile>, SyncError> {
+        self.call("outgoing", String::new())?;
+        Ok(self.outgoing.clone())
+    }
+
+    fn read_committed(
+        &self,
+        file: &CommittedFile,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, SyncError> {
+        self.call("read", format!("{}:{} {max}", file.commit, file.path))?;
+        Ok(self
+            .committed
+            .get(&(file.commit.clone(), file.path.clone()))
+            .map(|c| c[..c.len().min(max)].to_vec()))
+    }
+
     fn stage(&self, paths: &[String]) -> Result<(), SyncError> {
         self.call("stage", paths.join(","))
     }
@@ -128,6 +148,7 @@ fn on_main(upstream: Option<(u32, u32)>, changes: &[(&str, ChangeKind)]) -> Repo
             .map(|(path, kind)| Change {
                 path: (*path).into(),
                 kind: kind.clone(),
+                unstaged: true,
             })
             .collect(),
     }
@@ -322,7 +343,7 @@ fn a_push_commits_the_changes_and_pushes() {
         git.actions(),
         [
             "fetch",
-            "stage kitty/kitty.conf,zsh/.zshrc,old/gone,nvim/init.vim,nvim/init.lua",
+            "stage kitty/kitty.conf,zsh/.zshrc,old/gone,nvim/init.lua",
             "commit Update dotfiles",
             "push",
         ]
@@ -480,4 +501,120 @@ fn a_failed_commit_pushes_nothing() {
         })
     ));
     assert!(!git.actions().contains(&"push".to_owned()));
+}
+
+// --- Review of #19 ----------------------------------------------------------
+
+fn committed(commit: &str, path: &str) -> CommittedFile {
+    CommittedFile {
+        commit: commit.into(),
+        path: path.into(),
+    }
+}
+
+/// Finding 1: a secret already committed, but not yet pushed, stops the
+/// push too.
+#[test]
+fn a_secret_in_an_outgoing_commit_stops_the_push() {
+    let mut git = repo(on_main(Some((2, 0)), &[]));
+    git.outgoing = vec![
+        committed("c1", "gh/config.yml"),
+        committed("c2", "ssh/.ssh/id_rsa"),
+        committed("c2", "kitty/kitty.conf"),
+    ];
+    git.committed
+        .insert(("c1".into(), "gh/config.yml".into()), token());
+    git.committed.insert(
+        ("c2".into(), "kitty/kitty.conf".into()),
+        b"font_size 12".to_vec(),
+    );
+    let (s, git) = service(git);
+    let Err(SyncError::SecretsFound(found)) = s.push(&push(&[])) else {
+        panic!("not stopped");
+    };
+    let found: Vec<(&str, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.path.as_str(), f.commit.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("gh/config.yml", Some("c1")),
+            ("ssh/.ssh/id_rsa", Some("c2"))
+        ]
+    );
+    assert_eq!(git.actions(), ["fetch"]);
+    assert!(
+        git.calls()
+            .contains(&format!("read c2:kitty/kitty.conf {MAX_SCAN}"))
+    );
+    assert!(
+        !git.calls().iter().any(|c| c.contains("id_rsa ")),
+        "a name is enough"
+    );
+}
+
+#[test]
+fn an_allowed_committed_secret_goes_through() {
+    let mut git = repo(on_main(Some((1, 0)), &[]));
+    git.outgoing = vec![committed("c1", "app/.env")];
+    let (s, git) = service(git);
+    let report = s.push(&push(&["app/.env"])).unwrap();
+    assert_eq!(report.let_through[0].commit.as_deref(), Some("c1"));
+    assert_eq!(git.actions(), ["fetch", "push"]);
+}
+
+/// Finding 2: what git staged itself (`git mv`, `git rm`, `git rm
+/// --cached`) is committed as it is; only what has an unstaged part is
+/// staged, so git isn't handed a path it no longer has.
+#[test]
+fn only_changes_with_an_unstaged_part_are_staged() {
+    let mut status = on_main(
+        Some((0, 0)),
+        &[
+            ("b", ChangeKind::Renamed { from: "a".into() }),
+            ("gone", ChangeKind::Deleted),
+            ("app/.env", ChangeKind::Deleted),
+            ("edited", ChangeKind::Modified),
+            ("new", ChangeKind::Untracked),
+        ],
+    );
+    for c in &mut status.changes[..3] {
+        c.unstaged = false;
+    }
+    let (s, git) = service(repo(status));
+    assert_eq!(s.push(&push(&[])).map(|r| r.committed), Ok(5));
+    assert_eq!(
+        git.actions(),
+        [
+            "fetch",
+            "stage edited,new",
+            "commit Update dotfiles",
+            "push"
+        ]
+    );
+
+    let mut status = on_main(Some((0, 0)), &[("gone", ChangeKind::Deleted)]);
+    status.changes[0].unstaged = false;
+    let (s, git) = service(repo(status));
+    s.push(&push(&[])).unwrap();
+    assert_eq!(
+        git.actions(),
+        ["fetch", "commit Update dotfiles", "push"],
+        "nothing to stage"
+    );
+}
+
+/// Finding 3: after `homr remote <new>`, the old upstream is gone once the
+/// fetch prunes it: the push sets the upstream again, and sends the branch.
+#[test]
+fn an_upstream_gone_after_the_fetch_is_pushed_to_again() {
+    let mut git = repo(on_main(Some((0, 0)), &[]));
+    git.fetched = Some(on_main(None, &[]));
+    git.outgoing = vec![committed("c1", "kitty/kitty.conf")];
+    let (s, git) = service(git);
+    let report = s.push(&push(&[])).unwrap();
+    assert!(report.pushed && report.set_upstream);
+    assert_eq!(git.actions(), ["fetch", "push --set-upstream"]);
+    assert!(git.calls().contains(&"outgoing".to_owned()));
 }

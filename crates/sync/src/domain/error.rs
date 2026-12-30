@@ -56,12 +56,47 @@ impl SyncError {
         }
     }
 
-    /// `detail` (git's own words) is filtered here.
+    /// `detail` (git's own words) is filtered, then redacted
+    /// here (each URL as a refused one is, each token's shape as `***`): git
+    /// may repeat a remote's URL.
     pub fn git(action: &'static str, detail: &str) -> Self {
         Self::Git {
             action,
-            detail: text::plain(detail.trim()),
+            detail: redact_text(&text::plain(detail.trim())),
         }
+    }
+}
+
+/// Text that may hold URLs, safe to print: each word (between spaces,
+/// quotes and brackets) that holds a URL is redacted as a refused URL is,
+/// and each that looks like a token becomes `***`.
+fn redact_text(said: &str) -> String {
+    let mut shown = String::with_capacity(said.len());
+    let mut word = String::new();
+    for c in said.chars() {
+        if c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')') {
+            shown.push_str(&redact_word(&word));
+            word.clear();
+            shown.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    shown.push_str(&redact_word(&word));
+    shown
+}
+
+fn redact_word(word: &str) -> String {
+    // A URL, or scp's syntax with a password (`me:pw@host:path`).
+    let scp_password = word
+        .rsplit_once('@')
+        .is_some_and(|(user, _)| user.contains(':'));
+    if word.contains("://") || scp_password {
+        redact(word)
+    } else if super::scan_content(word.as_bytes()).is_some() {
+        "***".to_owned()
+    } else {
+        word.to_owned()
     }
 }
 
@@ -136,8 +171,58 @@ mod tests {
         let f = Finding {
             path: "a".into(),
             kind: SecretKind::PrivateKey,
+            commit: None,
         };
         SyncError::SecretsFound(vec![f; n])
+    }
+
+    /// Review of #19, finding 4: git may repeat a URL, credentials and all.
+    #[test]
+    fn credentials_in_what_git_says_are_redacted() {
+        let token = ["gh", "p_", &"a".repeat(36)].concat();
+        for said in [
+            "fatal: unable to access 'https://me:hunter2@host/x/': 403".to_owned(),
+            "fatal: repository \"https://me:hunter2@host/x\" not found".to_owned(),
+            "remote: <https://hunter2@host/x>".to_owned(),
+            "fatal: could not read from 'me:hunter2@host:dots'".to_owned(),
+            format!("remote: token {token} revoked"),
+            "fatal: 'https://host/x?access_token=hunter2' not found".to_owned(),
+        ] {
+            let shown = SyncError::git("fetch", &said).to_string();
+            assert!(
+                !shown.contains("hunter2") && !shown.contains(&token),
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            SyncError::git(
+                "fetch",
+                "fatal: unable to access 'https://me:hunter2@host/x/': 403"
+            )
+            .to_string(),
+            "git fetch failed: fatal: unable to access 'https://***@host/x/': 403"
+        );
+        assert_eq!(
+            SyncError::git(
+                "push",
+                "error: failed to push some refs to 'git@github.com:me/dots'"
+            )
+            .to_string(),
+            "git push failed: error: failed to push some refs to 'git@github.com:me/dots'",
+            "nothing to hide"
+        );
+    }
+
+    /// Filtered before redacted: an invisible character can't split a
+    /// token past the redaction, then be dropped.
+    #[test]
+    fn a_split_token_in_what_git_says_is_hidden() {
+        let half = "a".repeat(18);
+        let split = ["gh", "p_", &half, "\u{200b}", &half].concat();
+        assert_eq!(
+            SyncError::git("push", &format!("remote: {split}")).to_string(),
+            "git push failed: remote: ***"
+        );
     }
 
     #[test]

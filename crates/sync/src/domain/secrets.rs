@@ -44,6 +44,10 @@ pub struct Finding {
     /// Below the repository, as git gave it.
     pub path: String,
     pub kind: SecretKind,
+    /// The commit not yet pushed that holds it; `None` for a change not
+    /// yet committed. A committed secret stays in the history: it has to
+    /// be taken out of the commit, not just deleted later.
+    pub commit: Option<String>,
 }
 
 impl Finding {
