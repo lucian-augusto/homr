@@ -527,7 +527,7 @@ fn a_file_name_that_isnt_utf8_stops_the_push() {
         matches!(
             e,
             SyncError::NotUtf8 {
-                name: BadName::Committed,
+                name: BadName::Committed { .. },
                 ..
             }
         ),
@@ -727,6 +727,34 @@ fn a_missing_blob_is_an_error() {
     );
 }
 
+/// Review round 2, optional: a blob git can't unpack is named with git's
+/// reason, which it gives on stderr only.
+#[test]
+fn a_corrupt_blob_is_an_error_with_git_s_reason() {
+    let lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    write(&repo, "f", "a corrupt object");
+    lab.git(&repo, &["add", "f"]);
+    lab.git(&repo, &["commit", "-qm", "f"]);
+    let git = lab.cli(&repo);
+    let files = git.outgoing().unwrap();
+    let blob = files[0].blob.clone().unwrap();
+    let object = repo.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    let mut perms = fs::metadata(&object).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&object, perms).unwrap();
+    fs::write(&object, "garbage").unwrap();
+    let e = git
+        .read_committed(&files, 10, &mut |_, _| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains(&format!("can't read the blob {blob}: error: inflate")),
+        "{e}"
+    );
+}
+
 /// Finding 6: a push URL of its own would keep pushes on the old remote.
 #[test]
 fn a_separate_push_url_is_refused_when_switching() {
@@ -814,7 +842,7 @@ fn a_committed_name_that_isnt_utf8_must_be_renamed_in_its_commit() {
         matches!(
             e,
             SyncError::NotUtf8 {
-                name: BadName::Committed,
+                name: BadName::Committed { .. },
                 ..
             }
         ),
@@ -829,4 +857,112 @@ fn a_committed_name_that_isnt_utf8_must_be_renamed_in_its_commit() {
     let report = s.push(&PushRequest::default()).unwrap();
     assert!(report.pushed, "{report:?}");
     assert_eq!(lab.files_in(&origin), ["a", "b", "cafe"]);
+}
+
+// --- Review of #21, round 2 -----------------------------------------------------
+
+/// Finding 1: a submodule's own untracked files are nothing to commit.
+#[test]
+fn a_dirty_submodule_is_no_change() {
+    let lab = Lab::new();
+    let sub_remote = lab.bare("sub.git");
+    let sub = lab.path("sub");
+    fs::create_dir(&sub).unwrap();
+    lab.git(&sub, &["init", "-q"]);
+    write(&sub, "s", "s");
+    lab.git(&sub, &["add", "s"]);
+    lab.git(&sub, &["commit", "-qm", "s"]);
+    lab.git(&sub, &["push", "-q", sub_remote.to_str().unwrap(), "main"]);
+    let (repo, _, s) = lab.synced();
+    lab.git(
+        &repo,
+        &[
+            "submodule",
+            "-q",
+            "add",
+            sub_remote.to_str().unwrap(),
+            "plugin",
+        ],
+    );
+    lab.git(&repo, &["commit", "-qm", "add plugin"]);
+    s.push(&PushRequest::default()).unwrap();
+
+    write(&repo.join("plugin"), "doc/tags", "generated");
+    let before = lab.git(&repo, &["rev-parse", "HEAD"]);
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert_eq!(report.committed, 0, "{report:?}");
+    assert!(!report.pushed, "{report:?}");
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), before);
+
+    // Moved to another commit, it is a change.
+    let inner = repo.join("plugin");
+    lab.git(&inner, &["add", "doc/tags"]);
+    lab.git(&inner, &["commit", "-qm", "tags"]);
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert_eq!(report.committed, 1, "{report:?}");
+}
+
+/// Finding 2: a branch set to follow a URL, or a remote whose fetch
+/// doesn't cover it, has no upstream git shows, and is still not origin's.
+#[test]
+fn a_branch_following_a_url_or_an_unfetched_remote_is_not_origin_s() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    let other = lab.bare("other.git");
+    let other = other.to_str().unwrap();
+    lab.git(&repo, &["config", "branch.main.remote", other]);
+    lab.git(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
+    write(&repo, "c", "c");
+    assert_eq!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::PushBlocked(PushBlocked::NotOrigin {
+            remote: other.into()
+        }))
+    );
+    assert!(matches!(
+        s.pull(),
+        Err(SyncError::PullBlocked(PullBlocked::NotOrigin { .. }))
+    ));
+
+    lab.git(&repo, &["remote", "add", "fork", other]);
+    lab.git(
+        &repo,
+        &[
+            "config",
+            "remote.fork.fetch",
+            "+refs/heads/x:refs/remotes/fork/x",
+        ],
+    );
+    lab.git(&repo, &["config", "branch.main.remote", "fork"]);
+    assert_eq!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::PushBlocked(PushBlocked::NotOrigin {
+            remote: "fork".into()
+        }))
+    );
+    assert_eq!(
+        lab.git(&repo, &["config", "branch.main.remote"]).trim(),
+        "fork"
+    );
+    assert_eq!(lab.files_in(&origin), ["a", "b"], "nothing sent");
+}
+
+/// Finding 3: a new, empty remote's upstream isn't "gone", it isn't made
+/// yet: the message fits both.
+#[test]
+fn an_empty_remote_s_upstream_is_one_to_create() {
+    let lab = Lab::new();
+    let empty = lab.bare("empty.git");
+    let copy = lab.path("copy");
+    let s = lab.service(&copy);
+    s.clone_remote(&url(&empty)).unwrap();
+    let e = s.pull().unwrap_err().to_string();
+    assert!(
+        e.contains("\"origin/main\" isn't on the remote: push to create it"),
+        "{e}"
+    );
+    write(&copy, "first", "x");
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed && report.committed == 1, "{report:?}");
+    assert_eq!(lab.files_in(&empty), ["first"]);
 }

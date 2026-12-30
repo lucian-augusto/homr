@@ -93,6 +93,9 @@ pub(super) fn set_remote(url: &RemoteUrl, add: bool) -> Vec<OsString> {
     a
 }
 
+/// A submodule counts as changed only when it points at another commit:
+/// its own untracked or uncommitted files are nothing `git add` could stage
+/// here (`--ignore-submodules=dirty`).
 pub(super) fn status() -> Vec<OsString> {
     args([
         "--no-optional-locks",
@@ -101,18 +104,17 @@ pub(super) fn status() -> Vec<OsString> {
         "--branch",
         "-z",
         "--untracked-files=all",
+        "--ignore-submodules=dirty",
     ])
 }
 
-/// The remote and the branch there that `branch` (a full ref) follows,
-/// `\0` between them.
-pub(super) fn upstream_of(branch: &str) -> Vec<OsString> {
-    let mut a = args([
-        "for-each-ref",
-        "--format=%(upstream:remotename)%00%(upstream:remoteref)",
-        "--end-of-options",
-    ]);
-    a.push(branch.into());
+/// The branch's `key` setting (`remote`, `merge`): what it follows, read
+/// from its settings, which hold it even before its first commit, and even
+/// where git shows no upstream (a URL, a remote whose fetch doesn't cover
+/// it). Exits 1, with nothing, if it isn't set.
+pub(super) fn branch_setting(branch: &str, key: &str) -> Vec<OsString> {
+    let mut a = args(["config", "--get"]);
+    a.push(format!("branch.{branch}.{key}").into());
     a
 }
 
@@ -378,6 +380,15 @@ mod tests {
     }
 
     #[test]
+    fn a_submodule_s_own_changes_aren_t_listed() {
+        assert!(strings(&status()).contains(&"--ignore-submodules=dirty"));
+        assert_eq!(
+            strings(&branch_setting("laptop", "remote")),
+            ["config", "--get", "branch.laptop.remote"]
+        );
+    }
+
+    #[test]
     fn urls_paths_and_revisions_come_after_end_of_options() {
         let url = RemoteUrl::new("ssh://git@host/dots").unwrap();
         let repo = Path::new("/home/u/dotfiles");
@@ -402,7 +413,6 @@ mod tests {
                 push(Some("refs/heads/main")),
                 vec!["origin", "HEAD:refs/heads/main"],
             ),
-            (upstream_of("refs/heads/main"), vec!["refs/heads/main"]),
         ] {
             let a = strings(&a);
             let at = a.iter().position(|x| *x == "--end-of-options").unwrap();

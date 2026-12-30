@@ -324,7 +324,7 @@ puts URLs, paths and revisions after `--end-of-options`:
 | `homr init` | `git init --initial-branch=main <path>` (and a starter `homr.toml`) |
 | `homr clone <url>` | `git clone --no-recurse-submodules --origin origin <url> <path>` (whatever `clone.defaultRemoteName` says) |
 | `homr remote [<url>]` | `git config --get remote.origin.url` / `git remote add|set-url origin <url>`, refused while `remote.origin.pushurl` is set |
-| `homr status` | `git --no-optional-locks status --porcelain=v2 --branch -z --untracked-files=all`, and `git for-each-ref` for the upstream's remote |
+| `homr status` | `git --no-optional-locks status --porcelain=v2 --branch -z --untracked-files=all --ignore-submodules=dirty`, and `git config --get branch.<name>.remote` for the remote the branch follows |
 | `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin` → status → `git merge --ff-only @{upstream}` |
 | `homr push` | `git fetch --prune --no-recurse-submodules origin` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --set-upstream origin HEAD` for a first push |
 
@@ -345,17 +345,21 @@ does an unreachable remote. A first push has no upstream to compare with, though
 already has commits (a new GitHub repository made with a README, say), git refuses it after homr has
 committed. The commit is kept; merge with git, then push again. Fetching prunes: after `homr remote
 <url>`, the old remote's branches don't pass for the new one's, so an upstream the new remote doesn't
-have reads as gone (the push makes it again, to the same branch, and sends what it lacks; `refresh`
-says there's nothing to pull), and the old remote's history isn't taken as already pushed: the scan
-covers every commit the new remote lacks. A gone upstream still names its remote, so one on another
-remote still blocks. `homr remote <url>` is refused while `origin` has a push URL of its own
+isn't on the remote (the push makes it, on the same branch, and sends what it lacks; `refresh` says
+there's nothing to pull: the same as a new, empty remote's), and the old remote's history isn't taken
+as already pushed: the scan covers every commit the new remote lacks. The remote a branch follows,
+and its branch there, are read from the branch's settings (`branch.<name>.remote` and `.merge`),
+which hold them before its first commit, after its upstream is gone, and where git shows no upstream
+at all (a URL, a remote whose fetch doesn't cover the branch): any remote but `origin` blocks. `homr remote <url>` is refused while `origin` has a push URL of its own
 (`remote.origin.pushurl`): `git remote set-url` would leave pushes going to the old remote. Only the paths the scan
 saw are staged, and of them only those with a part in the working tree not yet staged: what git
 staged itself (`git mv`, `git rm`, `git rm --cached`) is committed as it is, and git isn't handed a
 path it no longer has. A file created during the scan isn't swept in unscanned; one edited during it
 can be, as `git add` reads it again. An untracked folder that is a git repository of its own (a
 plugin cloned in place) blocks the push: git would commit only a link to it, and another machine
-would get an empty folder. Make it a submodule, or remove its `.git`.
+would get an empty folder. Make it a submodule, or remove its `.git`. A submodule counts as changed
+only when it points at another commit: files it made itself (a plugin's `doc/tags`) are nothing to
+commit here (`--ignore-submodules=dirty`).
 
 git commands have no time limit: a remote that stops answering holds homr until git gives up.
 
@@ -368,7 +372,7 @@ follows `origin/main` pushes to `main`.
 the command and is named: converting it lossily could make two files one, for the scan and for
 `--allow-secret`. The advice depends on where it is. In the working tree or the index: rename it
 (with `git mv`, and commit that, if git tracks it). In a commit not pushed yet: rename it in that
-commit (`git commit --amend`, `git rebase -i`), since a later commit that renames it would still push
+commit, which the message names (`git commit --amend`, `git rebase -i`), since a later commit that renames it would still push
 the first. In a branch name: rename the branch.
 
 ## 7. Security design

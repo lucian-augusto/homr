@@ -2,6 +2,8 @@
 
 use homr_kernel::text;
 
+use super::shown_remote;
+
 /// The repository's state: its branch, how it stands against its upstream,
 /// and what changed. Branch and paths are kept as git gave them: print
 /// them through `text::plain` ([`RepoStatus::branch_display`],
@@ -108,7 +110,8 @@ pub enum PullBlocked {
     /// The branch follows a remote other than `origin`, which homr doesn't
     /// fetch: its counts would be stale.
     NotOrigin { remote: String },
-    /// The upstream is gone from the remote: nothing to pull.
+    /// The upstream isn't on the remote (deleted there, or a new, empty
+    /// remote): nothing to pull.
     Gone { name: String },
 }
 
@@ -132,10 +135,10 @@ impl PullBlocked {
             Self::NotOrigin { remote } => format!(
                 "the branch follows the remote {:?}, and homr syncs with {ORIGIN:?} only: \
                  point the branch at {ORIGIN:?}, or use git",
-                text::plain(remote)
+                shown_remote(remote)
             ),
             Self::Gone { name } => format!(
-                "the upstream {:?} is gone from the remote: push to make it again (homr push)",
+                "the upstream {:?} isn't on the remote: push to create it (homr push)",
                 text::plain(name)
             ),
         }

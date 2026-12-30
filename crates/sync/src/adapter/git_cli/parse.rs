@@ -20,17 +20,11 @@ fn utf8(name: BadName, bytes: &[u8]) -> Result<String, SyncError> {
     String::from_utf8(bytes.to_vec()).map_err(|_| SyncError::not_utf8(name, bytes))
 }
 
-/// A path from git's `action`: never empty.
-fn git_path(action: &'static str, bytes: &[u8]) -> Result<String, SyncError> {
+/// A path from git's `action`, found where `name` says: never empty.
+fn git_path(action: &'static str, name: BadName, bytes: &[u8]) -> Result<String, SyncError> {
     if bytes.is_empty() {
         return Err(malformed(action, "an empty path"));
     }
-    // From diff-tree, the name is in a commit not pushed yet.
-    let name = if action == "diff-tree" {
-        BadName::Committed
-    } else {
-        BadName::File
-    };
     utf8(name, bytes)
 }
 
@@ -87,7 +81,7 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
                 let (f, file) = fields(entry, 8).ok_or_else(|| malformed("status", "entry"))?;
                 let xy = xy(f[1])?;
                 status.changes.push(Change {
-                    path: git_path("status", file)?,
+                    path: git_path("status", BadName::File, file)?,
                     kind: kind(xy),
                     unstaged: xy[1] != b'.',
                 });
@@ -100,13 +94,13 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
                 let xy = xy(f[1])?;
                 let kind = if xy[0] == b'R' {
                     ChangeKind::Renamed {
-                        from: git_path("status", from)?,
+                        from: git_path("status", BadName::File, from)?,
                     }
                 } else {
                     ChangeKind::Added
                 };
                 status.changes.push(Change {
-                    path: git_path("status", file)?,
+                    path: git_path("status", BadName::File, file)?,
                     kind,
                     unstaged: xy[1] != b'.',
                 });
@@ -114,7 +108,7 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
             Some(b'u') => {
                 let (_, file) = fields(entry, 10).ok_or_else(|| malformed("status", "conflict"))?;
                 status.changes.push(Change {
-                    path: git_path("status", file)?,
+                    path: git_path("status", BadName::File, file)?,
                     kind: ChangeKind::Conflicted,
                     unstaged: true,
                 });
@@ -124,7 +118,7 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
                     .strip_prefix(b"? ")
                     .ok_or_else(|| malformed("status", "untracked"))?;
                 status.changes.push(Change {
-                    path: git_path("status", file)?,
+                    path: git_path("status", BadName::File, file)?,
                     kind: ChangeKind::Untracked,
                     unstaged: true,
                 });
@@ -167,7 +161,13 @@ pub(super) fn files_of_commits(out: &[u8]) -> Result<Vec<CommittedFile>, SyncErr
             let commit = commit
                 .clone()
                 .ok_or_else(|| malformed("diff-tree", "an entry"))?;
-            let path = git_path("diff-tree", path)?;
+            let path = git_path(
+                "diff-tree",
+                BadName::Committed {
+                    commit: commit.clone(),
+                },
+                path,
+            )?;
             if !seen.insert((commit.clone(), path.clone())) {
                 continue;
             }
@@ -290,13 +290,17 @@ mod tests {
             matches!(
                 e,
                 SyncError::NotUtf8 {
-                    name: BadName::Committed,
+                    name: BadName::Committed { .. },
                     ..
                 }
             ),
             "{e:?}"
         );
-        assert!(e.to_string().contains("rename it in that commit"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("in the commit c0ffee01, not pushed yet, so rename it in that commit"),
+            "{e}"
+        );
     }
 
     #[test]

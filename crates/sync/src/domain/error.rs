@@ -67,35 +67,37 @@ fn files_look(findings: &[Finding]) -> String {
 }
 
 /// Where a name that isn't UTF-8 was found, which decides how to fix it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BadName {
     /// A file in the working tree or the index.
     File,
-    /// A file in a commit not pushed yet: renaming it in a new commit
+    /// A file in `commit`, not pushed yet: renaming it in a new commit
     /// doesn't help, as that commit would still be pushed.
-    Committed,
+    Committed { commit: String },
     /// A branch.
     Branch,
 }
 
 impl BadName {
-    fn what(self) -> &'static str {
+    fn what(&self) -> &'static str {
         match self {
-            Self::File | Self::Committed => "file name",
+            Self::File | Self::Committed { .. } => "file name",
             Self::Branch => "branch name",
         }
     }
 
-    fn fix(self) -> &'static str {
+    fn fix(&self) -> String {
         match self {
             Self::File => {
-                "rename it (if git tracks it, with git mv, and commit that), then try again"
+                "rename it (if git tracks it, with git mv, and commit that), then try again".into()
             }
-            Self::Committed => {
-                "it is in a commit not pushed yet, so rename it in that commit (git commit \
-                 --amend if it is the last one, git rebase -i if not), then try again"
-            }
-            Self::Branch => "rename the branch (git branch -m), then try again",
+            // The id is git's hex (checked when read): safe to print.
+            Self::Committed { commit } => format!(
+                "it is in the commit {}, not pushed yet, so rename it in that commit (git \
+                 commit --amend if it is the last one, git rebase -i if not), then try again",
+                &commit[..commit.len().min(12)]
+            ),
+            Self::Branch => "rename the branch (git branch -m), then try again".into(),
         }
     }
 }

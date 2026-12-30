@@ -14,7 +14,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use self::command::Git;
-use crate::domain::{CommitMessage, CommittedFile, RemoteUrl, RepoStatus, SyncError, Upstream};
+use crate::domain::{
+    CommitMessage, CommittedFile, ORIGIN, RemoteUrl, RepoStatus, SyncError, Upstream,
+};
 use crate::port::outbound::GitRepository;
 
 /// git, for the one dotfiles folder it was made for.
@@ -47,11 +49,23 @@ impl GitCli {
 
     /// The upstream's remote and its branch there, for `branch` (a full
     /// ref): empty strings if it has none.
-    fn upstream_of(&self, branch: &str) -> Result<(String, String), SyncError> {
-        let out = self.run("for-each-ref", &command::upstream_of(branch))?;
-        let line = String::from_utf8_lossy(&out);
-        let (remote, merge) = line.trim_end().split_once('\0').unwrap_or_default();
-        Ok((remote.to_owned(), merge.to_owned()))
+    /// The branch's `key` setting (`remote`, `merge`), if set.
+    fn branch_setting(&self, branch: &str, key: &str) -> Result<Option<String>, SyncError> {
+        let output = self.git.output(
+            "config",
+            self.git
+                .command(true, &command::branch_setting(branch, key)),
+            None,
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout)
+                    .trim_end()
+                    .to_owned(),
+            )),
+            Some(1) => Ok(None),
+            _ => Err(command::failed("config", &output)),
+        }
     }
 }
 
@@ -136,7 +150,7 @@ impl GitRepository for GitCli {
         // is still known to be another remote's.
         let upstream = match (&parsed.branch, parsed.upstream) {
             (Some(branch), Some((name, counts))) => {
-                let (remote, _) = self.upstream_of(&format!("refs/heads/{branch}"))?;
+                let remote = self.branch_setting(branch, "remote")?.unwrap_or_default();
                 let (ahead, behind) = counts.unwrap_or_default();
                 Some(Upstream {
                     name,
@@ -146,6 +160,19 @@ impl GitRepository for GitCli {
                     gone: counts.is_none(),
                 })
             }
+            // git shows no upstream for one it has no tracking ref for (a
+            // URL, a remote whose fetch doesn't cover the branch): its
+            // remote is still not origin's, and the push must not re-point
+            // the branch.
+            (Some(branch), None) => self.branch_setting(branch, "remote")?.and_then(|remote| {
+                (remote != ORIGIN).then(|| Upstream {
+                    name: branch.clone(),
+                    remote,
+                    ahead: 0,
+                    behind: 0,
+                    gone: false,
+                })
+            }),
             _ => None,
         };
         Ok(RepoStatus {
@@ -250,8 +277,9 @@ impl GitRepository for GitCli {
         } else {
             let head = self.run("symbolic-ref", &command::current_branch())?;
             let head = String::from_utf8_lossy(&head).trim_end().to_owned();
-            let (_, merge) = self.upstream_of(&head)?;
-            Some(merge).filter(|m| !m.is_empty())
+            let branch = head.strip_prefix("refs/heads/").unwrap_or(&head);
+            self.branch_setting(branch, "merge")?
+                .filter(|m| !m.is_empty())
         };
         self.run("push", &command::push(branch.as_deref()))
             .map(drop)
@@ -322,10 +350,8 @@ impl GitCli {
                         _ => None,
                     };
                     let Some(size) = size else {
-                        return Err(SyncError::git(
-                            ACTION,
-                            &format!("git can't read the blob {blob}: {}", header.trim_end()),
-                        ));
+                        // Why is on stderr, read once git has stopped.
+                        return Ok(Some((*blob, header.trim_end().to_owned())));
                     };
                     let mut start = Vec::new();
                     (&mut out)
@@ -337,17 +363,29 @@ impl GitCli {
                     std::io::copy(&mut (&mut out).take(rest), &mut std::io::sink())
                         .map_err(broken)?;
                 }
-                Ok(())
+                Ok(None)
             });
-        // Stop git only if reading went wrong; otherwise it ends on its own.
-        if read.is_err() {
+        // Stop git unless every blob was read; otherwise it ends on its own.
+        if !matches!(read, Ok(None)) {
             let _ = child.kill();
         }
         let output = child.wait_with_output().map_err(broken)?;
         if let Some(writer) = writer {
             let _ = writer.join();
         }
-        read?;
+        if let Some((blob, header)) = read? {
+            // git's reason if it gave one (a corrupt object), else its
+            // header (`<id> missing`), else that it stopped.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let why = [stderr.trim(), header.as_str()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("git stopped before giving it");
+            return Err(SyncError::git(
+                ACTION,
+                &format!("git can't read the blob {blob}: {why}"),
+            ));
+        }
         if !output.status.success() {
             return Err(command::failed(ACTION, &output));
         }
