@@ -7,7 +7,9 @@
 //! - [`application`]: the service behind the inbound port
 //! - [`port`]: what the feature offers the UI (`inbound`) and what it needs
 //!   from git (`outbound`)
+//! - [`adapter`]: the git command line behind the outbound port
 
+pub mod adapter;
 pub mod application;
 pub mod domain;
 pub mod port;

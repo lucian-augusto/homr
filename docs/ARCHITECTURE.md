@@ -312,29 +312,87 @@ Rules (as in revu):
 
 ## 6. Git
 
-homr runs the `git` you have, so your SSH agent, credential helper, signing and `~/.gitconfig` work as
-usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
+homr runs the `git` you have (2.28 or newer), so your SSH agent, credential helper, signing and
+`~/.gitconfig` work as usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`).
+Each starts `git -c protocol.ext.allow=never --no-replace-objects` (so the history scanned is the
+history pushed: `git replace` can't show the scan a clean commit while the push sends the real one),
+works on the repository by `-C <repository>` (`init` and `clone`, which make it, by its path), and
+puts URLs, paths and revisions after `--end-of-options`:
 
 | Command | git |
 |---|---|
-| `homr init` | `git init --initial-branch=main` (and a starter `homr.toml`) |
-| `homr clone <url>` | `git clone --no-recurse-submodules --end-of-options <url> <path>` |
-| `homr remote [<url>]` | `git remote get-url origin` / `git remote add|set-url origin --end-of-options <url>` |
-| `homr status` | `git status --porcelain=v2 --branch -z --untracked-files=all` |
-| `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin` → status → `git merge --ff-only @{upstream}` |
-| `homr push` | `git fetch --prune origin` → status → secret scan of the changes and of the commits not yet pushed → `git add --all` of exactly the scanned paths that have an unstaged part (`--pathspec-from-file=- --pathspec-file-nul`, literal) → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
+| `homr init` | `git init --initial-branch=main <path>` (and a starter `homr.toml`) |
+| `homr clone <url>` | `git clone --no-recurse-submodules --origin origin <url> <path>` (whatever `clone.defaultRemoteName` says) |
+| `homr remote [<url>]` | `git config --get remote.origin.url` / `git remote add|set-url origin <url>`, refused while `remote.origin.pushurl` is set |
+| `homr status` | `git --no-optional-locks status --porcelain=v2 --branch -z --untracked-files=all --ignore-submodules=dirty`, and `git config --get branch.<name>.remote` for the remote the branch follows |
+| `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*'` → status → `git merge --ff-only @{upstream}` |
+| `homr push` | `git remote get-url --all [--push] origin` (one URL, the same for both) → `git fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*'` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules --no-follow-tags origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --no-follow-tags --set-upstream origin HEAD` for a first push (`HEAD:<its branch>` if the branch already follows one on `origin` that `origin`'s fetch doesn't cover, as after a single-branch clone); nothing before the first commit |
+
+The commits a push would send are those on no `origin` branch (`git rev-list HEAD --not
+--remotes=origin`). Their files come from one `git diff-tree --stdin -r -z --no-renames -m --root`
+(against each parent of a merge, so what a resolution added is seen; a rename as an addition;
+deletions left out), and their contents from one `git cat-file --batch`, read as it streams: only the
+first 64 KiB of each file is kept, however large it is, and each is scanned as it comes, then let
+go; a blob several files share is read once. Only regular files are read: a link or a submodule has
+no content of its own. A blob git can't find stops the push. Submodules are never pushed (whatever
+`submodule.recurse` or `push.recurseSubmodules` say): their commits aren't scanned. So homr can
+publish a pointer to a submodule commit that exists only on this machine, which another machine then
+can't check out: push the submodule itself with git first.
+
+Leaving out the commits on `origin`'s branches is only sound if those references say what the push's
+destination holds, so two things make sure of it. The fetch names every branch
+(`+refs/heads/*:refs/remotes/origin/*`) whatever `remote.origin.fetch` covers, so its prune leaves no
+reference to a branch `origin` no longer has (a narrowed fetch, `git remote set-branches`, prunes only
+what it covers). And a push must go to exactly the one URL the fetch reads (`git remote get-url --all`
+and `--push --all` give the same, single URL): a push URL of its own (`remote.origin.pushurl`), a
+second `remote.origin.url` (a fetch reads only the first, a push goes to all) or a push-only rewrite
+(`url.<base>.pushInsteadOf`) stops it before the fetch. For such a rewrite (an HTTPS `origin`
+pushed over SSH, a common global setting), pointing `origin` at the address it pushes to
+(`homr remote <url>`) makes the two agree. The full prune also deletes other references kept under
+`refs/remotes/origin/` (pull requests mapped to `origin/pr/*`, say); a plain `git fetch` brings them
+back if the remote still has them. Tags aren't pushed either (`--no-follow-tags`, whatever
+`push.followTags` says): an annotated tag's message isn't scanned.
+
+A `pre-commit` hook runs after the scan: one that stages files adds content homr never saw.
 
 Fetch and fast-forward are two steps rather than `git pull --ff-only`, so homr checks the fresh
 ahead/behind counts in between and says plainly when the branches have diverged. What needs no
 network (a conflict, a detached `HEAD`, no upstream) is checked before fetching. A push fetches first
 too, a first one included, so a branch behind its upstream stops before a commit is made, and so
-does an unreachable remote. Fetching prunes: after `homr remote <url>`, the old remote's branches
-don't pass for the new one's, so an upstream the new remote doesn't have reads as none (the push sets
-it again and sends the branch), and the old remote's history isn't taken as already pushed: the scan
-covers every commit the new remote lacks. Only the paths the scan saw are staged, and of them only those with a part in the working
-tree not yet staged: what git staged itself (`git mv`, `git rm`, `git rm --cached`) is committed as
-it is, and git isn't handed a path it no longer has. A file created during the scan isn't swept in
-unscanned; one edited during it can be, as `git add` reads it again.
+does an unreachable remote. A first push has no upstream to compare with, though: to a remote that
+already has commits (a new GitHub repository made with a README, say), git refuses it after homr has
+committed. The commit is kept; merge with git, then push again. Fetching prunes: after `homr remote
+<url>`, the old remote's branches don't pass for the new one's, so an upstream the new remote doesn't
+have isn't on the remote (the push makes it, on the same branch, and sends what it lacks; `refresh` says
+there's nothing to pull: the same as a new, empty remote's), and the old remote's history isn't taken
+as already pushed: the scan covers every commit the new remote lacks. The remote a branch follows,
+and its branch there, are read from the branch's settings (`branch.<name>.remote` and `.merge`),
+which hold them before its first commit, after its upstream is gone, and where git shows no upstream
+at all (a URL, a remote whose fetch doesn't cover the branch): any remote but `origin` blocks. `homr remote <url>` is refused while `origin` has a push URL of its own
+(`remote.origin.pushurl`): `git remote set-url` would leave pushes going to the old remote. A rename only in the working tree (`.R`, after `git add -N` of the new name) is the new
+file and the old one's deletion, both staged. Only the paths the scan
+saw are staged, and of them only those with a part in the working tree not yet staged: what git
+staged itself (`git mv`, `git rm`, `git rm --cached`) is committed as it is, and git isn't handed a
+path it no longer has. A file created during the scan isn't swept in unscanned; one edited during it
+can be, as `git add` reads it again. An untracked folder that is a git repository of its own (a
+plugin cloned in place) blocks the push: git would commit only a link to it, and another machine
+would get an empty folder. Make it a submodule, or remove its `.git`. A submodule counts as changed
+only when it points at another commit: files it made itself (a plugin's `doc/tags`) are nothing to
+commit here (`--ignore-submodules=dirty`).
+
+git commands have no time limit: a remote that stops answering holds homr until git gives up.
+
+**`origin` only.** homr fetches from and pushes to `origin`. A branch that follows another remote
+blocks `refresh` and `push` with a message saying so, rather than being pointed at `origin` behind
+your back. A push names `origin` and the upstream's branch there, so a local branch `laptop` that
+follows `origin/main` pushes to `main`.
+
+**Names must be UTF-8.** git gives file and branch names as bytes. One that isn't valid UTF-8 stops
+the command and is named: converting it lossily could make two files one, for the scan and for
+`--allow-secret`. The advice depends on where it is. In the working tree or the index: rename it
+(with `git mv`, and commit that, if git tracks it). In a commit not pushed yet: rename it in that
+commit, which the message names (`git commit --amend`, `git rebase -i`), since a later commit that renames it would still push
+the first. In a branch name: rename the branch.
 
 ## 7. Security design
 
@@ -391,8 +449,12 @@ unscanned; one edited during it can be, as `git add` reads it again.
    - URLs and paths go after `--end-of-options`; `-c protocol.ext.allow=never` on every call.
    - git starts without the environment variables that redirect it (`GIT_DIR`, `GIT_WORK_TREE`,
      `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, …): every `GIT_*` except an
-     allowlist for authentication and identity (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
-     `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, …). Always `-C <repository>`.
+     allowlist for authentication, identity and your own configuration files (`GIT_SSH`,
+     `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT`, `GIT_AUTHOR_*`,
+     `GIT_COMMITTER_*`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`). `GIT_EXEC_PATH` goes too, and so
+     do `GIT_SSL_CAINFO` and `GIT_ALLOW_PROTOCOL`: a certificate file or a protocol rule set there
+     belongs in git's configuration (`http.sslCAInfo`, `protocol.allow`) for homr to use it. Always
+     `-C <repository>`.
    - No submodules are fetched (`--no-recurse-submodules`).
    - Commit messages go on stdin (`--file=-`), never on the command line.
 7. *Secrets don't get pushed by accident.* Before `homr push` stages anything, each changed file is

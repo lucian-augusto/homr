@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::*;
-use crate::domain::{Change, CommittedFile, PullBlocked, PushBlocked, SecretKind, Upstream};
+use crate::domain::{
+    Change, CommittedFile, ORIGIN, PullBlocked, PushBlocked, SecretKind, Upstream,
+};
 
 // --- Fake -------------------------------------------------------------------
 
@@ -23,6 +25,8 @@ struct FakeGit {
     committed: BTreeMap<(String, String), Vec<u8>>,
     /// The command that fails, and what git says.
     fails: Option<(&'static str, &'static str)>,
+    /// A push would go somewhere other than where the fetch reads.
+    pushes_elsewhere: bool,
     calls: Mutex<Vec<String>>,
     fetched_yet: Mutex<bool>,
 }
@@ -49,7 +53,7 @@ impl FakeGit {
         self.calls()
             .into_iter()
             .filter(|c| !["is_repository", "remote", "status", "outgoing"].contains(&c.as_str()))
-            .filter(|c| !c.starts_with("read "))
+            .filter(|c| !c.starts_with("read"))
             .collect()
     }
 }
@@ -85,6 +89,10 @@ impl GitRepository for FakeGit {
         })
     }
 
+    fn pushes_where_it_fetches(&self) -> Result<bool, SyncError> {
+        Ok(!self.pushes_elsewhere)
+    }
+
     fn fetch(&self) -> Result<(), SyncError> {
         self.call("fetch", String::new())?;
         *self.fetched_yet.lock().unwrap() = true;
@@ -107,14 +115,21 @@ impl GitRepository for FakeGit {
 
     fn read_committed(
         &self,
-        file: &CommittedFile,
+        files: &[CommittedFile],
         max: usize,
-    ) -> Result<Option<Vec<u8>>, SyncError> {
-        self.call("read", format!("{}:{} {max}", file.commit, file.path))?;
-        Ok(self
-            .committed
-            .get(&(file.commit.clone(), file.path.clone()))
-            .map(|c| c[..c.len().min(max)].to_vec()))
+        each: &mut dyn FnMut(usize, &[u8]),
+    ) -> Result<(), SyncError> {
+        let named: Vec<String> = files
+            .iter()
+            .map(|f| format!("{}:{}", f.commit, f.path))
+            .collect();
+        self.call("read_committed", format!("{} {max}", named.join(",")))?;
+        for (i, f) in files.iter().enumerate() {
+            if let Some(c) = self.committed.get(&(f.commit.clone(), f.path.clone())) {
+                each(i, &c[..c.len().min(max)]);
+            }
+        }
+        Ok(())
     }
 
     fn stage(&self, paths: &[String]) -> Result<(), SyncError> {
@@ -138,8 +153,11 @@ impl GitRepository for FakeGit {
 fn on_main(upstream: Option<(u32, u32)>, changes: &[(&str, ChangeKind)]) -> RepoStatus {
     RepoStatus {
         branch: Some("main".into()),
+        unborn: false,
         upstream: upstream.map(|(ahead, behind)| Upstream {
             name: "origin/main".into(),
+            remote: ORIGIN.into(),
+            gone: false,
             ahead,
             behind,
         }),
@@ -517,6 +535,7 @@ fn committed(commit: &str, path: &str) -> CommittedFile {
     CommittedFile {
         commit: commit.into(),
         path: path.into(),
+        blob: Some(format!("blob-of-{commit}-{path}")),
     }
 }
 
@@ -552,10 +571,9 @@ fn a_secret_in_an_outgoing_commit_stops_the_push() {
         ]
     );
     assert_eq!(git.actions(), ["fetch"]);
-    assert!(
-        git.calls()
-            .contains(&format!("read c2:kitty/kitty.conf {MAX_SCAN}"))
-    );
+    assert!(git.calls().contains(&format!(
+        "read_committed c1:gh/config.yml,c2:kitty/kitty.conf {MAX_SCAN}"
+    )));
     assert!(
         !git.calls().iter().any(|c| c.contains("id_rsa ")),
         "a name is enough"
@@ -618,11 +636,66 @@ fn only_changes_with_an_unstaged_part_are_staged() {
 #[test]
 fn an_upstream_gone_after_the_fetch_is_pushed_to_again() {
     let mut git = repo(on_main(Some((0, 0)), &[]));
-    git.fetched = Some(on_main(None, &[]));
+    let mut fetched = on_main(Some((0, 0)), &[]);
+    fetched.upstream.as_mut().unwrap().gone = true;
+    git.fetched = Some(fetched);
     git.outgoing = vec![committed("c1", "kitty/kitty.conf")];
     let (s, git) = service(git);
     let report = s.push(&push(&[])).unwrap();
-    assert!(report.pushed && report.set_upstream);
-    assert_eq!(git.actions(), ["fetch", "push --set-upstream"]);
+    assert!(
+        report.pushed && !report.set_upstream,
+        "to the upstream's branch"
+    );
+    assert_eq!(git.actions(), ["fetch", "push"]);
     assert!(git.calls().contains(&"outgoing".to_owned()));
+}
+
+/// Review of #21, finding 4: a gone upstream on `origin` is pushed to
+/// again, even with nothing new: the push makes it.
+#[test]
+fn a_gone_upstream_is_pushed_to_again() {
+    let mut status = on_main(Some((0, 0)), &[]);
+    status.upstream.as_mut().unwrap().gone = true;
+    let (s, git) = service(repo(status));
+    let report = s.push(&push(&[])).unwrap();
+    assert!(report.pushed && !report.set_upstream, "{report:?}");
+    assert_eq!(git.actions(), ["fetch", "push"]);
+}
+
+/// Review of #21, round 3: an empty clone with nothing to commit has
+/// nothing to push yet, though its upstream isn't on the remote.
+#[test]
+fn nothing_is_pushed_before_the_first_commit() {
+    let mut status = on_main(Some((0, 0)), &[]);
+    status.unborn = true;
+    status.upstream.as_mut().unwrap().gone = true;
+    let (s, git) = service(repo(status.clone()));
+    let report = s.push(&push(&[])).unwrap();
+    assert!(!report.pushed, "{report:?}");
+    assert_eq!(git.actions(), ["fetch"]);
+
+    status.upstream = None;
+    let (s, git) = service(repo(status));
+    assert!(!s.push(&push(&[])).unwrap().pushed, "nor a first push");
+    assert_eq!(git.actions(), ["fetch"]);
+
+    let mut status = on_main(Some((0, 0)), &[("first", ChangeKind::Untracked)]);
+    status.unborn = true;
+    let (s, _) = service(repo(status));
+    let report = s.push(&push(&[])).unwrap();
+    assert!(
+        report.pushed && report.committed == 1,
+        "the first commit is"
+    );
+}
+
+/// Review of #21, round 4, finding 1: a push that would go somewhere the
+/// fetch didn't read stops before anything, the fetch included.
+#[test]
+fn a_push_elsewhere_than_the_fetch_stops_first() {
+    let mut git = repo(on_main(Some((1, 0)), &[("a", ChangeKind::Modified)]));
+    git.pushes_elsewhere = true;
+    let (s, git) = service(git);
+    assert_eq!(s.push(&push(&[])), Err(SyncError::SeparatePushUrl));
+    assert!(git.actions().is_empty(), "{:?}", git.actions());
 }

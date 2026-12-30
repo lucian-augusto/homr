@@ -29,6 +29,26 @@ pub enum SyncError {
         files_look(.0)
     )]
     SecretsFound(Vec<Finding>),
+    /// homr can't name it, so can't scan or stage it safely: a lossy
+    /// conversion could make two files one.
+    #[error(
+        "the {} {path:?} isn't valid UTF-8, which homr can't handle: {}",
+        .name.what(),
+        .name.fix()
+    )]
+    NotUtf8 { name: BadName, path: String },
+    /// A push to `origin` would go somewhere other than the one URL homr
+    /// fetches from (`remote.origin.pushurl`, a second `remote.origin.url`,
+    /// `url.<base>.pushInsteadOf`): the scan leaves out what the fetch saw,
+    /// so commits nobody scanned could go there.
+    #[error(
+        "origin pushes somewhere other than where it fetches from (remote.origin.pushurl, a \
+         second remote.origin.url, or url.<base>.pushInsteadOf): homr scans against what it \
+         fetched, so remove that with git, then try again; for a pushInsteadOf rewrite (an \
+         HTTPS origin pushed over SSH, say), point origin at the address it pushes to instead \
+         (homr remote <url>)"
+    )]
+    SeparatePushUrl,
     /// git refused or failed; `detail` is what it said, filtered.
     #[error("git {action} failed: {detail}")]
     Git {
@@ -51,6 +71,42 @@ fn files_look(findings: &[Finding]) -> String {
     }
 }
 
+/// Where a name that isn't UTF-8 was found, which decides how to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BadName {
+    /// A file in the working tree or the index.
+    File,
+    /// A file in `commit`, not pushed yet: renaming it in a new commit
+    /// doesn't help, as that commit would still be pushed.
+    Committed { commit: String },
+    /// A branch.
+    Branch,
+}
+
+impl BadName {
+    fn what(&self) -> &'static str {
+        match self {
+            Self::File | Self::Committed { .. } => "file name",
+            Self::Branch => "branch name",
+        }
+    }
+
+    fn fix(&self) -> String {
+        match self {
+            Self::File => {
+                "rename it (if git tracks it, with git mv, and commit that), then try again".into()
+            }
+            // The id is git's hex (checked when read): safe to print.
+            Self::Committed { commit } => format!(
+                "it is in the commit {}, not pushed yet, so rename it in that commit (git \
+                 commit --amend if it is the last one, git rebase -i if not), then try again",
+                &commit[..commit.len().min(12)]
+            ),
+            Self::Branch => "rename the branch (git branch -m), then try again".into(),
+        }
+    }
+}
+
 impl SyncError {
     /// The URL is shown filtered, then redacted ([`redact`]), whatever the
     /// reason: a URL refused for its credentials must not print them. The
@@ -69,6 +125,15 @@ impl SyncError {
         Self::Git {
             action,
             detail: redact_text(&text::plain(detail.trim())),
+        }
+    }
+
+    /// `path` (what `name` says it is) as git gave it, shown lossily and
+    /// filtered.
+    pub fn not_utf8(name: BadName, path: &[u8]) -> Self {
+        Self::NotUtf8 {
+            name,
+            path: text::plain(&String::from_utf8_lossy(path)),
         }
     }
 }
@@ -267,6 +332,15 @@ mod tests {
         assert!(
             two.to_string().contains(": 2 files look like secrets"),
             "{two}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_isnt_utf8_is_shown_lossily_and_filtered() {
+        assert_eq!(
+            SyncError::not_utf8(BadName::File, b"caf\xe9\x1b[2J.conf").to_string(),
+            "the file name \"caf\u{fffd}[2J.conf\" isn't valid UTF-8, which homr can't handle: \
+             rename it (if git tracks it, with git mv, and commit that), then try again"
         );
     }
 

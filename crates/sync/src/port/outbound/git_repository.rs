@@ -1,3 +1,5 @@
+#[cfg(doc)]
+use crate::domain::Upstream;
 use crate::domain::{CommitMessage, CommittedFile, RemoteUrl, RepoStatus, SyncError};
 
 /// git, working on the one dotfiles folder it was made for. Each method is
@@ -18,17 +20,26 @@ pub trait GitRepository: Send + Sync {
     /// been set by hand.
     fn remote(&self) -> Result<Option<String>, SyncError>;
 
-    /// Add `origin`, or point it at `url`.
+    /// Add `origin`, or point it at `url`. Refused
+    /// ([`SyncError::SeparatePushUrl`]) if `origin` has a push URL of its
+    /// own, which would keep pushes going to the old one.
     fn set_remote(&self, url: &RemoteUrl) -> Result<(), SyncError>;
 
     /// The branch, its upstream and the changes. An upstream the remote no
-    /// longer has (gone, once a fetch pruned it) is `None`: the next push
-    /// sets one.
+    /// longer has (once a fetch pruned it) is [`Upstream::gone`], its remote
+    /// still named.
     fn status(&self) -> Result<RepoStatus, SyncError>;
 
-    /// Fetch from `origin`, changing no branch, and prune the references
-    /// to what it no longer has: after `homr remote <url>` the old
-    /// remote's branches don't pass for the new one's.
+    /// Whether a push to `origin` goes to exactly the one URL it fetches
+    /// from: no push URL of its own, no second URL, no push-only rewrite.
+    /// The scan leaves out what the fetch saw there, so a push anywhere
+    /// else could send commits nobody scanned.
+    fn pushes_where_it_fetches(&self) -> Result<bool, SyncError>;
+    /// Fetch every branch from `origin`, changing no local branch, and
+    /// prune the references to what it no longer has, whatever the
+    /// configured fetch covers: afterwards `origin`'s references are what it
+    /// holds, so after `homr remote <url>` the old remote's branches don't
+    /// pass for the new one's.
     fn fetch(&self) -> Result<(), SyncError>;
 
     /// Move the branch to its upstream, only if that is a fast-forward.
@@ -43,13 +54,17 @@ pub trait GitRepository: Send + Sync {
     /// one, on no `origin` branch.
     fn outgoing(&self) -> Result<Vec<CommittedFile>, SyncError>;
 
-    /// Up to `max` bytes from the start of `file` as its commit holds it,
-    /// or `None` if it isn't a regular file there (a link, a submodule).
+    /// For each of `files` with a [`CommittedFile::blob`] (a link or a
+    /// submodule has none), up to `max` bytes from its start as its commit
+    /// holds it, handed to `each` with the file's index as it is read: one
+    /// at a time, never all held at once. A blob several files share is
+    /// read once. A blob git can't find is an error, not a file skipped.
     fn read_committed(
         &self,
-        file: &CommittedFile,
+        files: &[CommittedFile],
         max: usize,
-    ) -> Result<Option<Vec<u8>>, SyncError>;
+        each: &mut dyn FnMut(usize, &[u8]),
+    ) -> Result<(), SyncError>;
 
     /// Stage exactly these paths, each with a part in the working tree not
     /// yet staged (a change, an addition or a deletion), taken literally,
@@ -59,6 +74,9 @@ pub trait GitRepository: Send + Sync {
     /// Commit what is staged, the message given on stdin.
     fn commit(&self, message: &CommitMessage) -> Result<(), SyncError>;
 
-    /// `git push`, with `--set-upstream origin HEAD` for a branch's first.
+    /// Push `HEAD` to `origin`: to the branch the upstream names there
+    /// (gone or not), or, with `set_upstream`, for a branch's first push,
+    /// to one of its name, which becomes its upstream. Submodules are not
+    /// pushed.
     fn push(&self, set_upstream: bool) -> Result<(), SyncError>;
 }

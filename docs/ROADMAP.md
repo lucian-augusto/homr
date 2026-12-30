@@ -58,7 +58,7 @@ Decisions:
        transports or credentials in the URL), `CommitMessage`, `RepoStatus`, the secret scanner
        (names and content)
 2. [x] ports `SyncRepository` (in), `GitRepository` (out); `SyncService` against fakes
-3. [ ] `git_cli` adapter: one place that builds every command (`-C`, `--end-of-options`,
+3. [x] `git_cli` adapter: one place that builds every command (`-C`, `--end-of-options`,
        `-c protocol.ext.allow=never`, `GIT_*` scrubbed but for an allowlist, message on stdin, output
        captured and filtered); tested against real git and a local bare repository
 4. [ ] CLI: `init` (repository + starter manifest), `clone <url>`, `remote [<url>]`, `status` (adds

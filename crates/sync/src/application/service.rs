@@ -2,8 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::domain::{
-    ChangeKind, CommitMessage, Finding, Initialized, MAX_SCAN, Pulled, PushReport, PushRequest,
-    RemoteUrl, RepoStatus, SecretKind, SyncError, scan_content, scan_name, shown_remote,
+    ChangeKind, CommitMessage, CommittedFile, Finding, Initialized, MAX_SCAN, Pulled, PushReport,
+    PushRequest, RemoteUrl, RepoStatus, SecretKind, SyncError, scan_content, scan_name,
+    shown_remote,
 };
 use crate::port::inbound::SyncRepository;
 use crate::port::outbound::GitRepository;
@@ -56,8 +57,17 @@ impl SyncService {
                 });
             }
         }
-        for file in self.git.outgoing()? {
-            let kind = self.scan_one(&file.path, || self.git.read_committed(&file, MAX_SCAN))?;
+        // Names first; the rest read in one go, each start scanned as it
+        // comes, then let go.
+        let files = self.git.outgoing()?;
+        let mut kinds: Vec<Option<SecretKind>> = files.iter().map(|f| scan_name(&f.path)).collect();
+        let unnamed: Vec<usize> = (0..files.len()).filter(|&i| kinds[i].is_none()).collect();
+        let to_read: Vec<CommittedFile> = unnamed.iter().map(|&i| files[i].clone()).collect();
+        self.git
+            .read_committed(&to_read, MAX_SCAN, &mut |i, start| {
+                kinds[unnamed[i]] = scan_content(start);
+            })?;
+        for (file, kind) in files.into_iter().zip(kinds) {
             if let Some(kind) = kind {
                 findings.push(Finding {
                     path: file.path,
@@ -150,6 +160,10 @@ impl SyncRepository for SyncService {
         if self.git.remote()?.is_none() {
             return Err(SyncError::NoRemote);
         }
+        // The scan leaves out what the fetch saw: a push must go there.
+        if !self.git.pushes_where_it_fetches()? {
+            return Err(SyncError::SeparatePushUrl);
+        }
         // Always, a first push too: fresh counts (a push behind its
         // upstream would be refused after the commit is made), and the old
         // remote's branches pruned after `homr remote <url>`, so they don't
@@ -189,7 +203,12 @@ impl SyncRepository for SyncService {
         }
         let set_upstream = status.upstream.is_none();
         let ahead = status.upstream.as_ref().map_or(0, |u| u.ahead);
-        let pushed = committed > 0 || ahead > 0 || set_upstream;
+        // A gone upstream is made again by the push, commits or not.
+        let gone = status.upstream.as_ref().is_some_and(|u| u.gone);
+        // With no commit at all, there is nothing to push yet: git would
+        // fail on `HEAD`.
+        let pushed = (committed > 0 || ahead > 0 || set_upstream || gone)
+            && !(status.unborn && committed == 0);
         if pushed {
             self.git.push(set_upstream)?;
         }
