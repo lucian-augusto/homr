@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::*;
-use crate::domain::{Change, CommittedFile, PullBlocked, PushBlocked, SecretKind, Upstream};
+use crate::domain::{
+    Change, CommittedFile, ORIGIN, PullBlocked, PushBlocked, SecretKind, Upstream,
+};
 
 // --- Fake -------------------------------------------------------------------
 
@@ -49,7 +51,7 @@ impl FakeGit {
         self.calls()
             .into_iter()
             .filter(|c| !["is_repository", "remote", "status", "outgoing"].contains(&c.as_str()))
-            .filter(|c| !c.starts_with("read "))
+            .filter(|c| !c.starts_with("read"))
             .collect()
     }
 }
@@ -107,14 +109,22 @@ impl GitRepository for FakeGit {
 
     fn read_committed(
         &self,
-        file: &CommittedFile,
+        files: &[CommittedFile],
         max: usize,
-    ) -> Result<Option<Vec<u8>>, SyncError> {
-        self.call("read", format!("{}:{} {max}", file.commit, file.path))?;
-        Ok(self
-            .committed
-            .get(&(file.commit.clone(), file.path.clone()))
-            .map(|c| c[..c.len().min(max)].to_vec()))
+    ) -> Result<Vec<Option<Vec<u8>>>, SyncError> {
+        let named: Vec<String> = files
+            .iter()
+            .map(|f| format!("{}:{}", f.commit, f.path))
+            .collect();
+        self.call("read_committed", format!("{} {max}", named.join(",")))?;
+        Ok(files
+            .iter()
+            .map(|f| {
+                self.committed
+                    .get(&(f.commit.clone(), f.path.clone()))
+                    .map(|c| c[..c.len().min(max)].to_vec())
+            })
+            .collect())
     }
 
     fn stage(&self, paths: &[String]) -> Result<(), SyncError> {
@@ -140,6 +150,7 @@ fn on_main(upstream: Option<(u32, u32)>, changes: &[(&str, ChangeKind)]) -> Repo
         branch: Some("main".into()),
         upstream: upstream.map(|(ahead, behind)| Upstream {
             name: "origin/main".into(),
+            remote: ORIGIN.into(),
             ahead,
             behind,
         }),
@@ -517,6 +528,7 @@ fn committed(commit: &str, path: &str) -> CommittedFile {
     CommittedFile {
         commit: commit.into(),
         path: path.into(),
+        blob: Some(format!("blob-of-{commit}-{path}")),
     }
 }
 
@@ -552,10 +564,9 @@ fn a_secret_in_an_outgoing_commit_stops_the_push() {
         ]
     );
     assert_eq!(git.actions(), ["fetch"]);
-    assert!(
-        git.calls()
-            .contains(&format!("read c2:kitty/kitty.conf {MAX_SCAN}"))
-    );
+    assert!(git.calls().contains(&format!(
+        "read_committed c1:gh/config.yml,c2:kitty/kitty.conf {MAX_SCAN}"
+    )));
     assert!(
         !git.calls().iter().any(|c| c.contains("id_rsa ")),
         "a name is enough"

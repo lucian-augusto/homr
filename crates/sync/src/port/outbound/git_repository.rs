@@ -43,13 +43,14 @@ pub trait GitRepository: Send + Sync {
     /// one, on no `origin` branch.
     fn outgoing(&self) -> Result<Vec<CommittedFile>, SyncError>;
 
-    /// Up to `max` bytes from the start of `file` as its commit holds it,
-    /// or `None` if it isn't a regular file there (a link, a submodule).
+    /// Up to `max` bytes from the start of each file as its commit holds
+    /// it, in order, read in one go: `None` for one without a
+    /// [`CommittedFile::blob`] (a link, a submodule).
     fn read_committed(
         &self,
-        file: &CommittedFile,
+        files: &[CommittedFile],
         max: usize,
-    ) -> Result<Option<Vec<u8>>, SyncError>;
+    ) -> Result<Vec<Option<Vec<u8>>>, SyncError>;
 
     /// Stage exactly these paths, each with a part in the working tree not
     /// yet staged (a change, an addition or a deletion), taken literally,

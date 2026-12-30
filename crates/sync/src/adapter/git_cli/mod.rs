@@ -1,0 +1,298 @@
+//! The git command line behind [`GitRepository`]: homr runs the `git` you
+//! have, so your SSH agent, credential helper, signing and configuration
+//! work as usual. Every command is built in `command.rs`; its output is read
+//! in `parse.rs`. Needs git 2.28 or newer (`init --initial-branch`).
+
+mod command;
+mod parse;
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+
+use self::command::Git;
+use crate::domain::{CommitMessage, CommittedFile, RemoteUrl, RepoStatus, SyncError, Upstream};
+use crate::port::outbound::GitRepository;
+
+/// git, for the one dotfiles folder it was made for.
+pub struct GitCli {
+    git: Git,
+}
+
+impl fmt::Debug for GitCli {
+    // The environment may hold secrets: only the folder is shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitCli")
+            .field("repo", &self.git.repo())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GitCli {
+    /// `repo` is the dotfiles folder, absolute. `env` is the environment
+    /// git runs with (the process's own, normally): the `GIT_*` variables
+    /// that would point git elsewhere are taken out of it.
+    pub fn new(repo: PathBuf, env: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self {
+            git: Git::new(repo, env),
+        }
+    }
+
+    fn run(&self, action: &'static str, args: &[OsString]) -> Result<Vec<u8>, SyncError> {
+        self.git.run(action, true, args, None)
+    }
+
+    /// The upstream's remote and its branch there, for `branch` (a full
+    /// ref): empty strings if it has none.
+    fn upstream_of(&self, branch: &str) -> Result<(String, String), SyncError> {
+        let out = self.run("for-each-ref", &command::upstream_of(branch))?;
+        let line = String::from_utf8_lossy(&out);
+        let (remote, merge) = line.trim_end().split_once('\0').unwrap_or_default();
+        Ok((remote.to_owned(), merge.to_owned()))
+    }
+}
+
+/// A path below the repository as git gave it, safe to join: no root, no
+/// `..`.
+fn below(repo: &Path, path: &str) -> Option<PathBuf> {
+    let rel = Path::new(path);
+    rel.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then(|| repo.join(rel))
+}
+
+impl GitRepository for GitCli {
+    fn is_repository(&self) -> Result<bool, SyncError> {
+        let repo = self.git.repo();
+        if !repo.is_dir() {
+            return Ok(false);
+        }
+        let output = self.git.output(
+            "rev-parse",
+            self.git.command(true, &command::show_cdup()),
+            None,
+        )?;
+        if output.status.success() {
+            // Below another repository (`$HOME` itself, say) isn't one.
+            return Ok(output.stdout.iter().all(u8::is_ascii_whitespace));
+        }
+        if fs::symlink_metadata(repo.join(".git")).is_ok() {
+            // It looks like one, but git won't say: tell why.
+            return Err(command::failed("rev-parse", &output));
+        }
+        Ok(false)
+    }
+
+    fn init(&self) -> Result<(), SyncError> {
+        let args = command::init(self.git.repo());
+        self.git.run("init", false, &args, None).map(drop)
+    }
+
+    fn clone_remote(&self, url: &RemoteUrl) -> Result<(), SyncError> {
+        let args = command::clone(url, self.git.repo());
+        self.git.run("clone", false, &args, None).map(drop)
+    }
+
+    fn remote(&self) -> Result<Option<String>, SyncError> {
+        let output = self.git.output(
+            "config",
+            self.git.command(true, &command::remote_url()),
+            None,
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout)
+                    .trim_end()
+                    .to_owned(),
+            )),
+            Some(1) => Ok(None),
+            _ => Err(command::failed("config", &output)),
+        }
+    }
+
+    fn set_remote(&self, url: &RemoteUrl) -> Result<(), SyncError> {
+        let add = self.remote()?.is_none();
+        self.run("remote", &command::set_remote(url, add)).map(drop)
+    }
+
+    fn status(&self) -> Result<RepoStatus, SyncError> {
+        let parsed = parse::status(&self.run("status", &command::status())?)?;
+        let upstream = match (&parsed.branch, parsed.upstream) {
+            (Some(branch), Some((name, ahead, behind))) => {
+                let (remote, _) = self.upstream_of(&format!("refs/heads/{branch}"))?;
+                Some(Upstream {
+                    name,
+                    remote,
+                    ahead,
+                    behind,
+                })
+            }
+            _ => None,
+        };
+        Ok(RepoStatus {
+            branch: parsed.branch,
+            upstream,
+            changes: parsed.changes,
+        })
+    }
+
+    fn fetch(&self) -> Result<(), SyncError> {
+        self.run("fetch", &command::fetch()).map(drop)
+    }
+
+    fn fast_forward(&self) -> Result<(), SyncError> {
+        self.run("merge", &command::fast_forward()).map(drop)
+    }
+
+    fn read_start(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, SyncError> {
+        let Some(full) = below(self.git.repo(), path) else {
+            return Ok(None);
+        };
+        // Not followed: a link's target isn't what the commit holds.
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_file() => {}
+            _ => return Ok(None),
+        }
+        let mut start = Vec::new();
+        match fs::File::open(&full) {
+            Ok(file) => {
+                file.take(max as u64)
+                    .read_to_end(&mut start)
+                    .map_err(|e| SyncError::git("read", &format!("{path}: {e}")))?;
+                Ok(Some(start))
+            }
+            // Gone since git looked: nothing to scan.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(SyncError::git("read", &format!("{path}: {e}"))),
+        }
+    }
+
+    fn outgoing(&self) -> Result<Vec<CommittedFile>, SyncError> {
+        let head = self.git.output(
+            "rev-parse",
+            self.git.command(true, &command::has_head()),
+            None,
+        )?;
+        if !head.status.success() {
+            return Ok(Vec::new()); // No commit yet.
+        }
+        let commits = self.run("rev-list", &command::outgoing_commits())?;
+        if commits.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Vec::new());
+        }
+        let out = self.git.run(
+            "diff-tree",
+            true,
+            &command::files_of_commits(),
+            Some(commits),
+        )?;
+        parse::files_of_commits(&out)
+    }
+
+    fn read_committed(
+        &self,
+        files: &[CommittedFile],
+        max: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, SyncError> {
+        let blobs: Vec<&str> = files.iter().filter_map(|f| f.blob.as_deref()).collect();
+        let mut read = self.read_blobs(&blobs, max)?.into_iter();
+        Ok(files
+            .iter()
+            .map(|f| f.blob.as_ref().and_then(|_| read.next().flatten()))
+            .collect())
+    }
+
+    fn stage(&self, paths: &[String]) -> Result<(), SyncError> {
+        self.git
+            .run(
+                "add",
+                true,
+                &command::stage(),
+                Some(command::nul_list(paths)),
+            )
+            .map(drop)
+    }
+
+    fn commit(&self, message: &CommitMessage) -> Result<(), SyncError> {
+        let input = Some(command::message_bytes(message));
+        self.git
+            .run("commit", true, &command::commit(), input)
+            .map(drop)
+    }
+
+    fn push(&self, set_upstream: bool) -> Result<(), SyncError> {
+        let branch = if set_upstream {
+            None
+        } else {
+            let head = self.run("symbolic-ref", &command::current_branch())?;
+            let head = String::from_utf8_lossy(&head).trim_end().to_owned();
+            let (_, merge) = self.upstream_of(&head)?;
+            Some(merge).filter(|m| !m.is_empty())
+        };
+        self.run("push", &command::push(branch.as_deref()))
+            .map(drop)
+    }
+}
+
+impl GitCli {
+    /// The first `max` bytes of each blob, read by one `git cat-file
+    /// --batch` as it streams: a large file is skipped through, not held.
+    fn read_blobs(&self, blobs: &[&str], max: usize) -> Result<Vec<Option<Vec<u8>>>, SyncError> {
+        const ACTION: &str = "cat-file";
+        if blobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let broken = |e: std::io::Error| SyncError::git(ACTION, &e.to_string());
+        let mut cmd = self.git.command(true, &command::read_blobs());
+        cmd.stdin(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| SyncError::git(ACTION, &format!("couldn't run git: {e}")))?;
+        let input: Vec<u8> = blobs
+            .iter()
+            .flat_map(|b| format!("{b}\n").into_bytes())
+            .collect();
+        let writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input))
+        });
+        let mut starts = Vec::with_capacity(blobs.len());
+        if let Some(stdout) = child.stdout.take() {
+            let mut out = BufReader::new(stdout);
+            for _ in blobs {
+                let mut header = String::new();
+                out.read_line(&mut header).map_err(broken)?;
+                let size = match header.trim_end().rsplit_once(' ') {
+                    Some((id_type, size)) if id_type.ends_with(" blob") => size.parse::<u64>().ok(),
+                    _ => None,
+                };
+                let Some(size) = size else {
+                    // Missing, or not a blob: nothing to read but the line.
+                    starts.push(None);
+                    continue;
+                };
+                let mut start = Vec::new();
+                (&mut out)
+                    .take(size.min(max as u64))
+                    .read_to_end(&mut start)
+                    .map_err(broken)?;
+                let rest = size.saturating_sub(start.len() as u64) + 1; // and its `\n`
+                std::io::copy(&mut (&mut out).take(rest), &mut std::io::sink()).map_err(broken)?;
+                starts.push(Some(start));
+            }
+        }
+        let output = child.wait_with_output().map_err(broken)?;
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        if !output.status.success() {
+            return Err(command::failed(ACTION, &output));
+        }
+        if starts.len() != blobs.len() {
+            return Err(SyncError::git(ACTION, "git gave fewer blobs than asked"));
+        }
+        Ok(starts)
+    }
+}

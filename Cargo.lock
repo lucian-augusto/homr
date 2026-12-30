@@ -135,6 +135,7 @@ name = "homr-sync"
 version = "0.1.0"
 dependencies = [
  "homr-kernel",
+ "tempfile",
  "thiserror",
 ]
 

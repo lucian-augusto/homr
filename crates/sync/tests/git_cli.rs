@@ -1,0 +1,521 @@
+//! The git command line, and the service on it, against real git: local
+//! repositories and bare "remotes" in a temporary folder, with a git
+//! configuration of their own.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use homr_sync::adapter::git_cli::GitCli;
+use homr_sync::application::SyncService;
+use homr_sync::domain::{
+    ChangeKind, CommitMessage, Initialized, PullBlocked, Pulled, PushBlocked, PushRequest,
+    RemoteUrl, SyncError,
+};
+use homr_sync::port::inbound::SyncRepository;
+use homr_sync::port::outbound::GitRepository;
+use tempfile::TempDir;
+
+/// A folder of repositories, and the environment git runs with there.
+struct Lab {
+    dir: TempDir,
+    env: Vec<(OsString, OsString)>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gitconfig");
+        fs::write(
+            &config,
+            "[user]\n\tname = Tester\n\temail = t@example.com\n\
+             [init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n",
+        )
+        .unwrap();
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), dir.path().into()),
+            ("GIT_CONFIG_GLOBAL".into(), config.into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ];
+        if let Some(path) = std::env::var_os("PATH") {
+            env.push(("PATH".into(), path));
+        }
+        Self { dir, env }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        // Canonical: macOS's temporary folder is behind a link.
+        self.dir.path().canonicalize().unwrap().join(name)
+    }
+
+    /// Plain git, for setting the scene; panics if it fails.
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .env_clear()
+            .envs(self.env.iter().cloned())
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn bare(&self, name: &str) -> PathBuf {
+        let path = self.path(name);
+        fs::create_dir_all(&path).unwrap();
+        self.git(&path, &["init", "--bare", "-q"]);
+        path
+    }
+
+    fn cli(&self, repo: &Path) -> GitCli {
+        GitCli::new(repo.to_owned(), self.env.clone())
+    }
+
+    fn service(&self, repo: &Path) -> SyncService {
+        SyncService::new(Arc::new(self.cli(repo)))
+    }
+
+    /// A repository with one commit (`a` and `b`), pushed to a bare
+    /// `origin` it follows.
+    fn synced(&self) -> (PathBuf, PathBuf, SyncService) {
+        let origin = self.bare("origin.git");
+        let repo = self.path("dots");
+        let s = self.service(&repo);
+        s.init().unwrap();
+        write(&repo, "a", "one");
+        write(&repo, "b", "two");
+        s.set_remote(&url(&origin)).unwrap();
+        s.push(&PushRequest::default()).unwrap();
+        (repo, origin, s)
+    }
+
+    /// The files of the branch `main` in a bare repository.
+    fn files_in(&self, bare: &Path) -> Vec<String> {
+        let mut files: Vec<String> = self
+            .git(bare, &["ls-tree", "-r", "--name-only", "main"])
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        files.sort();
+        files
+    }
+}
+
+fn write(repo: &Path, path: &str, content: &str) {
+    let full = repo.join(path);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    fs::write(full, content).unwrap();
+}
+
+fn url(path: &Path) -> RemoteUrl {
+    RemoteUrl::new(path.to_str().unwrap()).unwrap()
+}
+
+fn token() -> String {
+    ["gh", "p_", &"a".repeat(36)].concat()
+}
+
+// --- init, clone, remote ---------------------------------------------------
+
+#[test]
+fn init_makes_the_folder_a_repository() {
+    let lab = Lab::new();
+    let repo = lab.path("dots");
+    let s = lab.service(&repo);
+    assert!(!lab.cli(&repo).is_repository().unwrap(), "missing");
+    assert_eq!(s.init(), Ok(Initialized::Created));
+    assert!(lab.cli(&repo).is_repository().unwrap());
+    assert_eq!(s.init(), Ok(Initialized::AlreadyThere));
+    assert_eq!(
+        lab.git(&repo, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "main"
+    );
+
+    // A folder inside a repository isn't one.
+    fs::create_dir(repo.join("inner")).unwrap();
+    assert!(!lab.cli(&repo.join("inner")).is_repository().unwrap());
+}
+
+#[test]
+fn clone_takes_the_remote_and_refuses_a_full_folder() {
+    let lab = Lab::new();
+    let (_, origin, _) = lab.synced();
+    let copy = lab.path("copy");
+    let s = lab.service(&copy);
+    s.clone_remote(&url(&origin)).unwrap();
+    assert_eq!(fs::read_to_string(copy.join("a")).unwrap(), "one");
+    assert_eq!(
+        s.remote().unwrap().as_deref(),
+        Some(origin.to_str().unwrap())
+    );
+
+    let full = lab.path("full");
+    write(&full, "x", "x");
+    let e = lab.service(&full).clone_remote(&url(&origin)).unwrap_err();
+    assert!(
+        matches!(&e, SyncError::Git { action: "clone", detail } if detail.contains("not an empty directory")),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_remote_is_added_then_changed() {
+    let lab = Lab::new();
+    let repo = lab.path("dots");
+    let s = lab.service(&repo);
+    s.init().unwrap();
+    assert_eq!(s.remote(), Ok(None));
+    s.set_remote(&url(&lab.path("one.git"))).unwrap();
+    s.set_remote(&url(&lab.path("two.git"))).unwrap();
+    assert_eq!(
+        s.remote().unwrap(),
+        Some(lab.path("two.git").to_str().unwrap().to_owned())
+    );
+}
+
+// --- status ----------------------------------------------------------------
+
+#[test]
+fn status_reads_every_kind_of_change() {
+    let lab = Lab::new();
+    let (repo, _, s) = lab.synced();
+    for f in ["c", "d", "e", "f"] {
+        write(&repo, f, f);
+    }
+    lab.git(&repo, &["add", "."]);
+    lab.git(&repo, &["commit", "-qm", "more"]);
+    write(&repo, "a", "edited");
+    write(&repo, "new", "x");
+    lab.git(&repo, &["add", "new"]);
+    fs::remove_file(repo.join("b")).unwrap();
+    lab.git(&repo, &["mv", "c", "c2"]);
+    lab.git(&repo, &["rm", "-q", "d"]);
+    fs::remove_file(repo.join("e")).unwrap();
+    std::os::unix::fs::symlink("a", repo.join("e")).unwrap();
+    write(&repo, "dir/untracked", "x");
+
+    let status = s.status().unwrap();
+    assert_eq!(status.branch.as_deref(), Some("main"));
+    let u = status.upstream.as_ref().unwrap();
+    assert_eq!(
+        (u.name.as_str(), u.remote.as_str(), u.ahead, u.behind),
+        ("origin/main", "origin", 1, 0)
+    );
+    let mut got: Vec<(String, ChangeKind, bool)> = status
+        .changes
+        .into_iter()
+        .map(|c| (c.path, c.kind, c.unstaged))
+        .collect();
+    got.sort_by(|x, y| x.0.cmp(&y.0));
+    use ChangeKind::*;
+    assert_eq!(
+        got,
+        [
+            ("a".into(), Modified, true),
+            ("b".into(), Deleted, true),
+            ("c2".into(), Renamed { from: "c".into() }, false),
+            ("d".into(), Deleted, false),
+            ("dir/untracked".into(), Untracked, true),
+            ("e".into(), TypeChanged, true),
+            ("new".into(), Added, false),
+        ]
+    );
+}
+
+#[test]
+fn a_detached_head_and_a_conflict_block_a_pull() {
+    let lab = Lab::new();
+    let (repo, _, s) = lab.synced();
+    lab.git(&repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(s.pull(), Err(SyncError::PullBlocked(PullBlocked::Detached)));
+    lab.git(&repo, &["checkout", "-q", "main"]);
+
+    lab.git(&repo, &["checkout", "-q", "-b", "side"]);
+    write(&repo, "a", "side");
+    lab.git(&repo, &["commit", "-qam", "side"]);
+    lab.git(&repo, &["checkout", "-q", "main"]);
+    write(&repo, "a", "main");
+    lab.git(&repo, &["commit", "-qam", "main"]);
+    let _ = Command::new("git")
+        .env_clear()
+        .envs(lab.env.iter().cloned())
+        .args(["-C", repo.to_str().unwrap(), "merge", "-q", "side"])
+        .output();
+    assert_eq!(
+        s.pull(),
+        Err(SyncError::PullBlocked(PullBlocked::Conflicted(1)))
+    );
+}
+
+// --- pull ------------------------------------------------------------------
+
+#[test]
+fn a_pull_fast_forwards_and_stops_where_the_branches_diverged() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    let other = lab.path("other");
+    lab.service(&other).clone_remote(&url(&origin)).unwrap();
+    write(&other, "c", "from the other machine");
+    lab.service(&other).push(&PushRequest::default()).unwrap();
+
+    assert_eq!(s.pull(), Ok(Pulled::FastForwarded { commits: 1 }));
+    assert_eq!(
+        fs::read_to_string(repo.join("c")).unwrap(),
+        "from the other machine"
+    );
+    assert_eq!(s.pull(), Ok(Pulled::UpToDate));
+
+    write(&other, "d", "there");
+    lab.service(&other).push(&PushRequest::default()).unwrap();
+    write(&repo, "e", "here");
+    lab.git(&repo, &["add", "e"]);
+    lab.git(&repo, &["commit", "-qm", "here"]);
+    assert_eq!(
+        s.pull(),
+        Err(SyncError::PullBlocked(PullBlocked::Diverged {
+            ahead: 1,
+            behind: 1
+        }))
+    );
+    assert_eq!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::PushBlocked(PushBlocked::Behind {
+            ahead: 1,
+            behind: 1
+        }))
+    );
+}
+
+#[test]
+fn an_upstream_outside_origin_blocks_both() {
+    let lab = Lab::new();
+    let (repo, _, s) = lab.synced();
+    let fork = lab.bare("fork.git");
+    lab.git(&repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    lab.git(&repo, &["push", "-q", "-u", "fork", "main"]);
+    let not = || "fork".to_owned();
+    assert_eq!(
+        s.pull(),
+        Err(SyncError::PullBlocked(PullBlocked::NotOrigin {
+            remote: not()
+        }))
+    );
+    assert_eq!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::PushBlocked(PushBlocked::NotOrigin {
+            remote: not()
+        }))
+    );
+}
+
+// --- push ------------------------------------------------------------------
+
+#[test]
+fn a_push_commits_with_the_message_and_sends_it() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    write(&repo, "kitty/kitty.conf", "font_size 12");
+    let request = PushRequest {
+        message: Some(CommitMessage::new("Tune kitty\n\n# kept, not a comment").unwrap()),
+        allow_secrets: Vec::new(),
+    };
+    let report = s.push(&request).unwrap();
+    assert!(report.pushed && report.committed == 1 && !report.set_upstream);
+    assert_eq!(
+        lab.git(&origin, &["log", "-1", "--format=%B", "main"])
+            .trim_end(),
+        "Tune kitty\n\n# kept, not a comment"
+    );
+    assert_eq!(lab.files_in(&origin), ["a", "b", "kitty/kitty.conf"]);
+}
+
+/// Review of #19: what git staged itself is committed as it is.
+#[test]
+fn a_push_after_git_mv_git_rm_and_rm_cached() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    write(&repo, "c", "x");
+    write(&repo, "app/.env.example", "x");
+    s.push(&PushRequest::default()).unwrap();
+
+    lab.git(&repo, &["mv", "a", "a2"]);
+    lab.git(&repo, &["rm", "-q", "b"]);
+    lab.git(&repo, &["rm", "-q", "--cached", "c"]);
+    write(&repo, ".gitignore", "c\n");
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed, "{report:?}");
+    assert_eq!(
+        lab.files_in(&origin),
+        [".gitignore", "a2", "app/.env.example"]
+    );
+}
+
+/// Review of #19: switching remotes, the branch following one.
+#[test]
+fn after_switching_remotes_the_new_one_gets_everything() {
+    let lab = Lab::new();
+    let (_, _, s) = lab.synced();
+    let new = lab.bare("new.git");
+    s.set_remote(&url(&new)).unwrap();
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed && report.set_upstream, "{report:?}");
+    assert_eq!(lab.files_in(&new), ["a", "b"]);
+}
+
+/// Review of #19, round 2: a branch without an upstream, switched to a new
+/// remote, sends the old history too: it is scanned.
+#[test]
+fn an_old_committed_token_stops_a_push_to_a_new_remote() {
+    let lab = Lab::new();
+    let origin = lab.bare("old.git");
+    let repo = lab.path("dots");
+    let s = lab.service(&repo);
+    s.init().unwrap();
+    s.set_remote(&url(&origin)).unwrap();
+    write(&repo, "gh/config.yml", &format!("token: {}", token()));
+    s.push(&PushRequest {
+        message: None,
+        allow_secrets: vec!["gh/config.yml".into()],
+    })
+    .unwrap();
+    lab.git(&repo, &["checkout", "-q", "-b", "laptop"]);
+    let new = lab.bare("new.git");
+    s.set_remote(&url(&new)).unwrap();
+
+    let Err(SyncError::SecretsFound(found)) = s.push(&PushRequest::default()) else {
+        panic!("not stopped");
+    };
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "gh/config.yml");
+    assert!(found[0].commit.is_some());
+    assert!(lab.git(&new, &["branch"]).is_empty(), "nothing pushed");
+}
+
+#[test]
+fn a_secret_in_a_merge_resolution_is_found() {
+    let lab = Lab::new();
+    let (repo, _, s) = lab.synced();
+    lab.git(&repo, &["checkout", "-q", "-b", "side"]);
+    write(&repo, "s", "side");
+    lab.git(&repo, &["add", "s"]);
+    lab.git(&repo, &["commit", "-qm", "side"]);
+    lab.git(&repo, &["checkout", "-q", "main"]);
+    lab.git(&repo, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    write(&repo, "resolved", &token());
+    lab.git(&repo, &["add", "resolved"]);
+    lab.git(&repo, &["commit", "-qm", "merge"]);
+
+    let Err(SyncError::SecretsFound(found)) = s.push(&PushRequest::default()) else {
+        panic!("not stopped");
+    };
+    let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["resolved"]);
+}
+
+#[test]
+fn committed_files_are_read_as_committed_links_not_at_all() {
+    let lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    write(&repo, "big", &"x".repeat(100_000));
+    std::os::unix::fs::symlink("a", repo.join("link")).unwrap();
+    lab.git(&repo, &["mv", "a", "renamed"]);
+    lab.git(&repo, &["add", "."]);
+    lab.git(&repo, &["commit", "-qm", "c"]);
+    write(&repo, "big", "changed since");
+
+    let git = lab.cli(&repo);
+    let mut files = git.outgoing().unwrap();
+    files.sort_by(|x, y| x.path.cmp(&y.path));
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["big", "link", "renamed"], "a rename as an addition");
+    let read = git.read_committed(&files, 10).unwrap();
+    assert_eq!(
+        read[0].as_deref(),
+        Some(&b"xxxxxxxxxx"[..]),
+        "as committed, cut"
+    );
+    assert_eq!(read[1], None, "a link has no content");
+    assert_eq!(read[2].as_deref(), Some(&b"one"[..]));
+}
+
+#[test]
+fn a_first_push_before_any_commit_scans_nothing_old() {
+    let lab = Lab::new();
+    let repo = lab.path("dots");
+    let s = lab.service(&repo);
+    s.init().unwrap();
+    assert_eq!(lab.cli(&repo).outgoing(), Ok(Vec::new()), "no commit yet");
+}
+
+// --- the environment --------------------------------------------------------
+
+#[test]
+fn git_s_redirecting_variables_are_ignored() {
+    let mut lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    let elsewhere = lab.path("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    lab.git(&elsewhere, &["init", "-q"]);
+    lab.env
+        .push(("GIT_DIR".into(), elsewhere.join(".git").into()));
+    lab.env
+        .push(("GIT_WORK_TREE".into(), elsewhere.clone().into()));
+    write(&repo, "mine", "x");
+    let status = lab.service(&repo).status().unwrap();
+    assert_eq!(status.changes.len(), 1, "{status:?}");
+    assert_eq!(status.changes[0].path, "mine");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_name_that_isnt_utf8_stops_the_push() {
+    use std::os::unix::ffi::OsStrExt;
+    let lab = Lab::new();
+    let (repo, _, s) = lab.synced();
+    fs::write(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe9")), "x").unwrap();
+    assert!(matches!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::NotUtf8 { .. })
+    ));
+}
+
+/// Pushes always go to `origin`, to the branch the upstream names there,
+/// not to one named like the local branch.
+#[test]
+fn a_push_goes_to_the_upstream_s_branch() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    lab.git(
+        &repo,
+        &["checkout", "-q", "-b", "laptop", "--track", "origin/main"],
+    );
+    write(&repo, "c", "from the laptop branch");
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed && !report.set_upstream, "{report:?}");
+    assert_eq!(lab.files_in(&origin), ["a", "b", "c"]);
+    assert_eq!(
+        lab.git(&origin, &["branch", "--format=%(refname:short)"])
+            .trim(),
+        "main"
+    );
+}
+
+/// A link is committed as a link: what it points at isn't read.
+#[test]
+fn a_link_s_target_is_not_scanned() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    let outside = lab.path("outside-token");
+    fs::write(&outside, token()).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("link")).unwrap();
+    assert!(s.push(&PushRequest::default()).unwrap().pushed);
+    assert_eq!(lab.files_in(&origin), ["a", "b", "link"]);
+}

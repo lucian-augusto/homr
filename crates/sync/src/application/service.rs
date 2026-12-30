@@ -2,8 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::domain::{
-    ChangeKind, CommitMessage, Finding, Initialized, MAX_SCAN, Pulled, PushReport, PushRequest,
-    RemoteUrl, RepoStatus, SecretKind, SyncError, scan_content, scan_name, shown_remote,
+    ChangeKind, CommitMessage, CommittedFile, Finding, Initialized, MAX_SCAN, Pulled, PushReport,
+    PushRequest, RemoteUrl, RepoStatus, SecretKind, SyncError, scan_content, scan_name,
+    shown_remote,
 };
 use crate::port::inbound::SyncRepository;
 use crate::port::outbound::GitRepository;
@@ -56,8 +57,23 @@ impl SyncService {
                 });
             }
         }
-        for file in self.git.outgoing()? {
-            let kind = self.scan_one(&file.path, || self.git.read_committed(&file, MAX_SCAN))?;
+        // Names first; the rest read in one go, in order.
+        let files = self.git.outgoing()?;
+        let mut kinds: Vec<Option<SecretKind>> = files.iter().map(|f| scan_name(&f.path)).collect();
+        let unnamed: Vec<CommittedFile> = files
+            .iter()
+            .zip(&kinds)
+            .filter(|(_, kind)| kind.is_none())
+            .map(|(f, _)| f.clone())
+            .collect();
+        let mut starts = self.git.read_committed(&unnamed, MAX_SCAN)?.into_iter();
+        for kind in kinds.iter_mut().filter(|k| k.is_none()) {
+            *kind = starts
+                .next()
+                .flatten()
+                .and_then(|start| scan_content(&start));
+        }
+        for (file, kind) in files.into_iter().zip(kinds) {
             if let Some(kind) = kind {
                 findings.push(Finding {
                     path: file.path,

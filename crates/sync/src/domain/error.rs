@@ -29,6 +29,10 @@ pub enum SyncError {
         files_look(.0)
     )]
     SecretsFound(Vec<Finding>),
+    /// homr can't name it, so can't scan or stage it safely: a lossy
+    /// conversion could make two files one.
+    #[error("the file name {path:?} isn't valid UTF-8, which homr can't handle: rename it")]
+    NotUtf8 { path: String },
     /// git refused or failed; `detail` is what it said, filtered.
     #[error("git {action} failed: {detail}")]
     Git {
@@ -69,6 +73,13 @@ impl SyncError {
         Self::Git {
             action,
             detail: redact_text(&text::plain(detail.trim())),
+        }
+    }
+
+    /// `path` as git gave it, shown lossily and filtered.
+    pub fn not_utf8(path: &[u8]) -> Self {
+        Self::NotUtf8 {
+            path: text::plain(&String::from_utf8_lossy(path)),
         }
     }
 }
@@ -267,6 +278,14 @@ mod tests {
         assert!(
             two.to_string().contains(": 2 files look like secrets"),
             "{two}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_isnt_utf8_is_shown_lossily_and_filtered() {
+        assert_eq!(
+            SyncError::not_utf8(b"caf\xe9\x1b[2J.conf").to_string(),
+            "the file name \"caf\u{fffd}[2J.conf\" isn't valid UTF-8, which homr can't handle: rename it"
         );
     }
 

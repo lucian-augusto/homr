@@ -15,10 +15,15 @@ pub struct RepoStatus {
     pub changes: Vec<Change>,
 }
 
+/// The one remote homr fetches from and pushes to.
+pub const ORIGIN: &str = "origin";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     /// As git names it: `origin/main`.
     pub name: String,
+    /// The remote it is on: homr syncs with [`ORIGIN`] only.
+    pub remote: String,
     /// Commits here that the upstream lacks.
     pub ahead: u32,
     /// Commits there that this branch lacks.
@@ -80,6 +85,9 @@ pub struct CommittedFile {
     pub commit: String,
     /// Below the repository, as git gave it.
     pub path: String,
+    /// Its content's id, if it is a regular file there: a link or a
+    /// submodule has no content to scan.
+    pub blob: Option<String>,
 }
 
 /// Why a fast-forward pull (fetch, then `merge --ff-only`) can't go ahead.
@@ -94,6 +102,9 @@ pub enum PullBlocked {
     Diverged { ahead: u32, behind: u32 },
     /// A merge was left unresolved.
     Conflicted(usize),
+    /// The branch follows a remote other than `origin`, which homr doesn't
+    /// fetch: its counts would be stale.
+    NotOrigin { remote: String },
 }
 
 impl PullBlocked {
@@ -113,6 +124,11 @@ impl PullBlocked {
                 "{} left from an unresolved merge: resolve them with git first",
                 count(*n, "file")
             ),
+            Self::NotOrigin { remote } => format!(
+                "the branch follows the remote {:?}, and homr syncs with {ORIGIN:?} only: \
+                 point the branch at {ORIGIN:?}, or use git",
+                text::plain(remote)
+            ),
         }
     }
 }
@@ -127,6 +143,8 @@ pub enum PushBlocked {
     /// The upstream has commits this branch doesn't: a push would be
     /// refused (`ahead` may be 0).
     Behind { ahead: u32, behind: u32 },
+    /// The branch follows a remote other than `origin`.
+    NotOrigin { remote: String },
 }
 
 impl PushBlocked {
@@ -134,6 +152,10 @@ impl PushBlocked {
         match self {
             Self::Detached => PullBlocked::Detached.describe(),
             Self::Conflicted(n) => PullBlocked::Conflicted(*n).describe(),
+            Self::NotOrigin { remote } => PullBlocked::NotOrigin {
+                remote: remote.clone(),
+            }
+            .describe(),
             Self::Behind { ahead: 0, behind } => format!(
                 "the upstream has {} this branch doesn't: refresh first (homr refresh)",
                 count(*behind as usize, "commit")
@@ -187,6 +209,9 @@ impl RepoStatus {
             return Some(PushBlocked::Detached);
         }
         match &self.upstream {
+            Some(u) if u.remote != ORIGIN => Some(PushBlocked::NotOrigin {
+                remote: u.remote.clone(),
+            }),
             Some(u) if u.behind > 0 => Some(PushBlocked::Behind {
                 ahead: u.ahead,
                 behind: u.behind,
@@ -212,6 +237,9 @@ impl RepoStatus {
         }
         match &self.upstream {
             None => Some(PullBlocked::NoUpstream),
+            Some(u) if u.remote != ORIGIN => Some(PullBlocked::NotOrigin {
+                remote: u.remote.clone(),
+            }),
             Some(u) if u.ahead > 0 && u.behind > 0 => Some(PullBlocked::Diverged {
                 ahead: u.ahead,
                 behind: u.behind,
@@ -234,6 +262,7 @@ mod tests {
             branch: branch.map(str::to_owned),
             upstream: upstream.map(|(ahead, behind)| Upstream {
                 name: "origin/main".into(),
+                remote: ORIGIN.into(),
                 ahead,
                 behind,
             }),
@@ -311,6 +340,28 @@ mod tests {
             status(None, Some((0, 1)), &[Modified, Conflicted]).push_blocked(),
             Some(PushBlocked::Conflicted(1)),
             "a conflict first, whatever else"
+        );
+    }
+
+    #[test]
+    fn an_upstream_outside_origin_blocks_both() {
+        let mut s = status(Some("main"), Some((0, 0)), &[]);
+        s.upstream.as_mut().unwrap().remote = "\u{1b}[2Jfork".into();
+        let not = "\u{1b}[2Jfork".to_owned();
+        assert_eq!(
+            s.pull_blocked(),
+            Some(PullBlocked::NotOrigin {
+                remote: not.clone()
+            })
+        );
+        assert_eq!(
+            s.push_blocked(),
+            Some(PushBlocked::NotOrigin { remote: not })
+        );
+        let said = s.push_blocked().unwrap().describe();
+        assert!(
+            said.starts_with("the branch follows the remote \"[2Jfork\""),
+            "{said}"
         );
     }
 
