@@ -211,9 +211,10 @@ pub(super) fn commit() -> Vec<OsString> {
 /// To `origin` always: `HEAD` to `branch` there (the one the branch
 /// follows), or, with none, to a branch of its name. With `set_upstream`,
 /// that becomes what it follows. Never the submodules
-/// (`submodule.recurse` would push theirs, unscanned).
+/// (`submodule.recurse` would push theirs, unscanned), nor tags.
 pub(super) fn push(branch: Option<&str>, set_upstream: bool) -> Vec<OsString> {
-    let mut a = args(["push", "--no-recurse-submodules"]);
+    // Nor tags: `push.followTags` would send annotated ones, unscanned.
+    let mut a = args(["push", "--no-recurse-submodules", "--no-follow-tags"]);
     if set_upstream {
         a.push("--set-upstream".into());
     }
@@ -434,12 +435,16 @@ mod tests {
             ["--no-recurse-submodules", "--origin", "origin"]
         );
         assert_eq!(
-            strings(&push(None, true))[1..3],
-            ["--no-recurse-submodules", "--set-upstream"]
+            strings(&push(None, true))[1..4],
+            [
+                "--no-recurse-submodules",
+                "--no-follow-tags",
+                "--set-upstream"
+            ]
         );
         assert_eq!(
-            strings(&push(Some("refs/heads/main"), false))[1],
-            "--no-recurse-submodules"
+            strings(&push(Some("refs/heads/main"), false))[1..3],
+            ["--no-recurse-submodules", "--no-follow-tags"]
         );
     }
 

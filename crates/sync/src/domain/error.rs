@@ -44,7 +44,9 @@ pub enum SyncError {
     #[error(
         "origin pushes somewhere other than where it fetches from (remote.origin.pushurl, a \
          second remote.origin.url, or url.<base>.pushInsteadOf): homr scans against what it \
-         fetched, so remove that with git, then try again"
+         fetched, so remove that with git, then try again; for a pushInsteadOf rewrite (an \
+         HTTPS origin pushed over SSH, say), point origin at the address it pushes to instead \
+         (homr remote <url>)"
     )]
     SeparatePushUrl,
     /// git refused or failed; `detail` is what it said, filtered.

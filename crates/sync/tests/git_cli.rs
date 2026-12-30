@@ -109,6 +109,17 @@ impl Lab {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // A process forked while the script was open for writing holds it
+        // until it execs: running it then fails with "Text file busy"
+        // (ETXTBSY, Linux). Once it runs, no such process is left.
+        for _ in 0..100 {
+            match Command::new(&script).arg("--version").output() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
         let mut env = self.env.clone();
         for (k, v) in &mut env {
             if k == "PATH" {
@@ -1202,4 +1213,43 @@ fn a_working_tree_rename_drops_the_old_file() {
     let report = s.push(&PushRequest::default()).unwrap();
     assert!(report.pushed, "{report:?}");
     assert_eq!(lab.files_in(&origin), ["b", "renamed"]);
+}
+
+// --- Review of #21, round 5 -----------------------------------------------------
+
+/// Finding 1: with a `pushInsteadOf` rewrite (an HTTPS origin pushed over
+/// SSH), pointing origin at the address it pushes to is the way out the
+/// error gives.
+#[test]
+fn origin_at_its_push_address_is_the_way_out_of_a_rewrite() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    let ssh = lab.bare("ssh.git");
+    let rewrite = format!("url.{}.pushInsteadOf", ssh.to_str().unwrap());
+    lab.git(&repo, &["config", &rewrite, origin.to_str().unwrap()]);
+    let e = s.push(&PushRequest::default()).unwrap_err();
+    assert_eq!(e, SyncError::SeparatePushUrl);
+    assert!(
+        e.to_string()
+            .contains("point origin at the address it pushes to instead (homr remote <url>)"),
+        "{e}"
+    );
+    s.set_remote(&url(&ssh)).unwrap();
+    assert!(s.push(&PushRequest::default()).unwrap().pushed);
+    assert_eq!(lab.files_in(&ssh), ["a", "b"]);
+}
+
+/// Optional: `push.followTags` doesn't send annotated tags, whose messages
+/// nobody scanned.
+#[test]
+fn a_push_sends_no_tags() {
+    let lab = Lab::with_config("[push]\n\tfollowTags = true\n");
+    let (repo, origin, s) = lab.synced();
+    write(&repo, "c", "c");
+    lab.git(&repo, &["add", "c"]);
+    lab.git(&repo, &["commit", "-qm", "c"]);
+    lab.git(&repo, &["tag", "-a", "v1", "-m", "a tag message"]);
+    assert!(s.push(&PushRequest::default()).unwrap().pushed);
+    assert_eq!(lab.files_in(&origin), ["a", "b", "c"]);
+    assert!(lab.git(&origin, &["tag"]).is_empty(), "no tag sent");
 }

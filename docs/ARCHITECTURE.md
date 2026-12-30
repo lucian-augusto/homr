@@ -326,7 +326,7 @@ puts URLs, paths and revisions after `--end-of-options`:
 | `homr remote [<url>]` | `git config --get remote.origin.url` / `git remote add|set-url origin <url>`, refused while `remote.origin.pushurl` is set |
 | `homr status` | `git --no-optional-locks status --porcelain=v2 --branch -z --untracked-files=all --ignore-submodules=dirty`, and `git config --get branch.<name>.remote` for the remote the branch follows |
 | `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*'` → status → `git merge --ff-only @{upstream}` |
-| `homr push` | `git remote get-url --all [--push] origin` (one URL, the same for both) → `git fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*'` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --set-upstream origin HEAD` for a first push (`HEAD:<its branch>` if the branch already follows one on `origin` that `origin`'s fetch doesn't cover, as after a single-branch clone); nothing before the first commit |
+| `homr push` | `git remote get-url --all [--push] origin` (one URL, the same for both) → `git fetch --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*'` → status → secret scan of the changes and of the commits not yet pushed → `git --literal-pathspecs add --all --pathspec-from-file=- --pathspec-file-nul` of exactly the scanned paths that have an unstaged part → `git commit --file=- --cleanup=whitespace` → `git push --no-recurse-submodules --no-follow-tags origin HEAD:<upstream's branch>`, or `git push --no-recurse-submodules --no-follow-tags --set-upstream origin HEAD` for a first push (`HEAD:<its branch>` if the branch already follows one on `origin` that `origin`'s fetch doesn't cover, as after a single-branch clone); nothing before the first commit |
 
 The commits a push would send are those on no `origin` branch (`git rev-list HEAD --not
 --remotes=origin`). Their files come from one `git diff-tree --stdin -r -z --no-renames -m --root`
@@ -346,7 +346,12 @@ reference to a branch `origin` no longer has (a narrowed fetch, `git remote set-
 what it covers). And a push must go to exactly the one URL the fetch reads (`git remote get-url --all`
 and `--push --all` give the same, single URL): a push URL of its own (`remote.origin.pushurl`), a
 second `remote.origin.url` (a fetch reads only the first, a push goes to all) or a push-only rewrite
-(`url.<base>.pushInsteadOf`) stops it before the fetch.
+(`url.<base>.pushInsteadOf`) stops it before the fetch. For such a rewrite (an HTTPS `origin`
+pushed over SSH, a common global setting), pointing `origin` at the address it pushes to
+(`homr remote <url>`) makes the two agree. The full prune also deletes other references kept under
+`refs/remotes/origin/` (pull requests mapped to `origin/pr/*`, say); a plain `git fetch` brings them
+back if the remote still has them. Tags aren't pushed either (`--no-follow-tags`, whatever
+`push.followTags` says): an annotated tag's message isn't scanned.
 
 A `pre-commit` hook runs after the scan: one that stages files adds content homr never saw.
 
