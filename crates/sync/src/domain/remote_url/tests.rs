@@ -279,3 +279,17 @@ fn a_refused_local_path_is_shown_whole() {
         "{message}"
     );
 }
+
+/// Review of #18, round 3: what comes before `://` is a scheme only if it
+/// is shaped like one; otherwise it is scp's syntax, redacted as such.
+#[test]
+fn a_password_before_the_slashes_is_not_shown() {
+    for url in ["me:hunter2@host://srv/dots", "me:hunter2@https://host/dots"] {
+        let e = RemoteUrl::new(url).unwrap_err();
+        let (message, debug) = (e.to_string(), format!("{e:?}"));
+        assert!(
+            !message.contains("hunter2") && !debug.contains("hunter2"),
+            "{debug}"
+        );
+    }
+}

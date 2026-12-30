@@ -33,9 +33,17 @@ impl SyncError {
 fn redact(url: &str) -> String {
     const UNCLEAR: &str = "(not shown: where its credentials end can't be told)";
     const TOKEN: &str = "(not shown: it holds what looks like a token)";
+    // A scheme only if shaped like one: `me:pw@host://…` is scp's syntax.
     let (mut shown, rest) = match url.split_once("://") {
-        Some((scheme, rest)) => (format!("{scheme}://"), rest),
-        None => (String::new(), url),
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) =>
+        {
+            (format!("{scheme}://"), rest)
+        }
+        _ => (String::new(), url),
     };
     let mut tail = rest;
     // An absolute local path has no address: an `@` in it is a name.
