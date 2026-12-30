@@ -152,15 +152,11 @@ pub(super) fn fast_forward() -> Vec<OsString> {
     args(["merge", "--ff-only", "--end-of-options", "@{upstream}"])
 }
 
-/// Exits non-zero, with nothing, before the first commit.
+/// Exits 1, with nothing, before the first commit. No `--end-of-options`:
+/// `HEAD` is a fixed word, and `rev-parse` only takes that option from git
+/// 2.30, where an older one might exit 1 on it, passing for "no commit".
 pub(super) fn has_head() -> Vec<OsString> {
-    args([
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        "--end-of-options",
-        "HEAD",
-    ])
+    args(["rev-parse", "--verify", "--quiet", "HEAD"])
 }
 
 /// The commits on no `origin` branch: what a push would send (a branch's
@@ -384,6 +380,16 @@ mod tests {
                 "origin",
                 "+refs/heads/*:refs/remotes/origin/*"
             ]
+        );
+    }
+
+    /// Issue #22: no `--end-of-options` for `rev-parse`, which git 2.28
+    /// may not know there.
+    #[test]
+    fn the_head_check_takes_no_end_of_options() {
+        assert_eq!(
+            strings(&has_head()),
+            ["rev-parse", "--verify", "--quiet", "HEAD"]
         );
     }
 

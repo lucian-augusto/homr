@@ -3,6 +3,9 @@
 
 mod browse;
 mod link;
+mod sync;
+
+pub use sync::STARTER_MANIFEST;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -31,6 +34,13 @@ pub fn run(
         err_failed: false,
     };
     let code = match command {
+        Command::Init => sync::init(&services, env, &mut io),
+        Command::Clone { url } => sync::clone(&services, url, env, &mut io),
+        Command::Remote { url } => sync::remote(&services, url.as_deref(), &mut io),
+        Command::Push {
+            message,
+            allow_secret,
+        } => sync::push(&services, message.as_ref(), allow_secret, &mut io),
         Command::List => browse::list(&services, &mut io),
         Command::Status { packages } => browse::status(&services, packages, &mut io),
         Command::Profiles => browse::profiles(&services, &mut io),
@@ -58,7 +68,7 @@ pub fn run(
     // whatever became of their report.
     let read_only = matches!(
         command,
-        Command::List | Command::Status { .. } | Command::Profiles
+        Command::List | Command::Status { .. } | Command::Profiles | Command::Remote { url: None }
     );
     match io.failed.take() {
         None => Ok(code),
@@ -117,6 +127,18 @@ impl Io<'_> {
     pub(crate) fn line(&mut self, text: &str) {
         let line = text::plain(text);
         self.write(false, &line);
+    }
+
+    /// `homr: warning: …` to `err`, filtered.
+    pub(crate) fn warn(&mut self, text: &str) {
+        let line = text::plain(&format!("homr: warning: {text}"));
+        self.write(true, &line);
+    }
+
+    /// One line to `err`, filtered.
+    pub(crate) fn err_line(&mut self, text: &str) {
+        let line = text::plain(text);
+        self.write(true, &line);
     }
 
     /// Each warning on its own line, to `err`, filtered.

@@ -8,6 +8,9 @@ use homr_packages::adapter::fs::{HomeFs, RepoSource, StateFile};
 use homr_packages::application::PackagesService;
 use homr_packages::domain::Os;
 use homr_packages::port::inbound::{BrowsePackages, LinkPackages};
+use homr_sync::adapter::git_cli::GitCli;
+use homr_sync::application::SyncService;
+use homr_sync::port::inbound::SyncRepository;
 
 use crate::config::Env;
 
@@ -25,6 +28,9 @@ pub const OS: Os = if cfg!(target_os = "macos") {
 pub struct Services {
     pub browse: Arc<dyn BrowsePackages>,
     pub link: Arc<dyn LinkPackages>,
+    pub sync: Arc<dyn SyncRepository>,
+    /// The repository, as homr was told it.
+    pub repo: PathBuf,
     /// `$HOME` as the plans give paths (its real path), to print `~/…`.
     pub home: PathBuf,
 }
@@ -48,6 +54,11 @@ pub fn wire(env: &Env, repo: &Path) -> anyhow::Result<Services> {
     Ok(Services {
         browse: packages.clone(),
         link: packages,
+        sync: Arc::new(SyncService::new(Arc::new(GitCli::new(
+            repo.to_path_buf(),
+            env.vars.clone(),
+        )))),
+        repo: repo.to_path_buf(),
         home: std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()),
     })
 }

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use homr_kernel::{PackageName, ProfileName};
 use homr_packages::domain::ConflictPolicy;
+use homr_sync::domain::CommitMessage;
 
 const AFTER_HELP: &str = "\
 The repository is --repo, else `repo` in ~/.config/homr/config.toml
@@ -38,9 +39,26 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Make the repository a git repository, with a starter homr.toml, and
+    /// use it.
+    Init,
+    /// Clone your dotfiles repository, and use it.
+    Clone {
+        /// Where it is: https://, ssh://, user@host:path or a local path.
+        // Read as text: clap would quote a refused value, credentials and
+        // all; homr's own check shows it redacted.
+        #[arg(value_name = "URL")]
+        url: String,
+    },
+    /// Show the remote homr pushes to and pulls from (origin), or set it.
+    Remote {
+        #[arg(value_name = "URL")]
+        url: Option<String>,
+    },
     /// Packages: whether selected here, linked or in conflict.
     List,
-    /// Each file's state, for every package or those named.
+    /// Each file's state, for every package or those named, and the
+    /// repository's.
     Status {
         #[arg(value_name = "PACKAGE", value_parser = package)]
         packages: Vec<PackageName>,
@@ -74,6 +92,18 @@ pub enum Command {
     },
     /// The profiles in homr.toml.
     Profiles,
+    /// Commit every change in the repository and push it to origin, after
+    /// a scan for secrets.
+    #[command(visible_alias = "update")]
+    Push {
+        /// The commit's message (default: "Update dotfiles").
+        #[arg(short, long, value_name = "TEXT", value_parser = message)]
+        message: Option<CommitMessage>,
+        /// Push this file although it looks like a secret (its path in the
+        /// repository, exactly). Repeat for more.
+        #[arg(long = "allow-secret", value_name = "PATH")]
+        allow_secret: Vec<String>,
+    },
 }
 
 /// What to do about something already where a link should go.
@@ -107,6 +137,10 @@ pub struct DryRun {
 
 fn package(text: &str) -> Result<PackageName, String> {
     PackageName::new(text).map_err(|e| e.to_string())
+}
+
+fn message(text: &str) -> Result<CommitMessage, String> {
+    CommitMessage::new(text).map_err(|e| e.to_string())
 }
 
 fn profile(text: &str) -> Result<ProfileName, String> {

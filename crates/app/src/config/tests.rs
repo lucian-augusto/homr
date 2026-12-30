@@ -8,6 +8,7 @@ fn env(home: &str) -> Env {
         config_home: None,
         state_home: None,
         cwd: Some(PathBuf::from("/work")),
+        vars: Vec::new(),
     }
 }
 

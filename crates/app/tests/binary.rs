@@ -51,6 +51,10 @@ impl Home {
             .env("HOME", self.home())
             .env("XDG_CONFIG_HOME", self.base.join("config"))
             .env("XDG_STATE_HOME", self.base.join("state"))
+            // git, with a configuration of the test's own.
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_GLOBAL", self.base.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(self.home());
         command
     }
