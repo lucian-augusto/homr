@@ -322,16 +322,16 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
 | `homr remote [<url>]` | `git remote get-url origin` / `git remote add|set-url origin --end-of-options <url>` |
 | `homr status` | `git status --porcelain=v2 --branch -z --untracked-files=all` |
 | `homr refresh` | status → `git fetch --prune --no-recurse-submodules origin` → status → `git merge --ff-only @{upstream}` |
-| `homr push` | status → `git fetch --prune origin` (if there is an upstream) → status → secret scan of the changes and of the commits not yet pushed → `git add --all` of exactly the scanned paths that have an unstaged part (`--pathspec-from-file=- --pathspec-file-nul`, literal) → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
+| `homr push` | `git fetch --prune origin` → status → secret scan of the changes and of the commits not yet pushed → `git add --all` of exactly the scanned paths that have an unstaged part (`--pathspec-from-file=- --pathspec-file-nul`, literal) → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
 
 Fetch and fast-forward are two steps rather than `git pull --ff-only`, so homr checks the fresh
 ahead/behind counts in between and says plainly when the branches have diverged. What needs no
 network (a conflict, a detached `HEAD`, no upstream) is checked before fetching. A push fetches first
-too, so a branch behind its upstream stops before a commit is made (once it has an upstream: a first
-push doesn't fetch, so a remote that has commits already refuses it after the commit is made).
-Fetching prunes: after `homr remote <url>`, the old remote's branches don't pass for the new one's,
-so an upstream the new remote doesn't have reads as none, and the push sets it again and sends the
-branch. Only the paths the scan saw are staged, and of them only those with a part in the working
+too, a first one included, so a branch behind its upstream stops before a commit is made, and so
+does an unreachable remote. Fetching prunes: after `homr remote <url>`, the old remote's branches
+don't pass for the new one's, so an upstream the new remote doesn't have reads as none (the push sets
+it again and sends the branch), and the old remote's history isn't taken as already pushed: the scan
+covers every commit the new remote lacks. Only the paths the scan saw are staged, and of them only those with a part in the working
 tree not yet staged: what git staged itself (`git mv`, `git rm`, `git rm --cached`) is committed as
 it is, and git isn't handed a path it no longer has. A file created during the scan isn't swept in
 unscanned; one edited during it can be, as `git add` reads it again.
@@ -409,7 +409,8 @@ unscanned; one edited during it can be, as `git add` reads it again.
 8. *Untrusted text is printed through `text::plain`*: control characters (escape sequences),
    bidi controls, zero-width and tag characters are dropped from file names, package names from the
    repository, and everything git prints. git's output is captured and filtered, never passed through;
-   in what git says, a URL is redacted as a refused one is, and a token's shape becomes `***`;
+   in what git says, a URL is redacted as a refused one is, from its scheme to the next space (a quote
+   or a bracket may be part of a password), and a token's shape becomes `***`;
    prompts for passwords and passphrases go to the terminal directly, as git and ssh open it themselves.
 9. *State is private.* `~/.local/state/homr` is created 0700 (a link there is refused) and
    `state.toml` 0600, written to a new file and renamed into place. It is changed under a lock

@@ -26,7 +26,7 @@ pub enum SyncError {
     /// Nothing was staged. The findings are listed by the caller.
     #[error(
         "push stopped, nothing was staged: {} like secrets (let one through with --allow-secret <path>)",
-        files_look(.0.len())
+        files_look(.0)
     )]
     SecretsFound(Vec<Finding>),
     /// git refused or failed; `detail` is what it said, filtered.
@@ -37,7 +37,13 @@ pub enum SyncError {
     },
 }
 
-fn files_look(n: usize) -> String {
+/// One file found in several commits is one file.
+fn files_look(findings: &[Finding]) -> String {
+    let n = findings
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     if n == 1 {
         "1 file looks".to_owned()
     } else {
@@ -67,14 +73,15 @@ impl SyncError {
     }
 }
 
-/// Text that may hold URLs, safe to print: each word (between spaces,
-/// quotes and brackets) that holds a URL is redacted as a refused URL is,
-/// and each that looks like a token becomes `***`.
+/// Text that may hold URLs, safe to print: in each word (between spaces:
+/// a quote or a bracket may be part of a password), a URL is redacted as a
+/// refused one is, from its scheme on; a word that looks like a token
+/// becomes `***`.
 fn redact_text(said: &str) -> String {
     let mut shown = String::with_capacity(said.len());
     let mut word = String::new();
     for c in said.chars() {
-        if c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')') {
+        if c.is_whitespace() {
             shown.push_str(&redact_word(&word));
             word.clear();
             shown.push(c);
@@ -87,11 +94,17 @@ fn redact_text(said: &str) -> String {
 }
 
 fn redact_word(word: &str) -> String {
-    // A URL, or scp's syntax with a password (`me:pw@host:path`).
-    let scp_password = word
+    if let Some(at) = word.find("://") {
+        // What opens the word (a quote, a bracket) is kept before the scheme.
+        let before = word[..at]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        return format!("{}{}", redact_word(before), redact(&word[before.len()..]));
+    }
+    // scp's syntax with a password (`me:pw@host:path`).
+    if word
         .rsplit_once('@')
-        .is_some_and(|(user, _)| user.contains(':'));
-    if word.contains("://") || scp_password {
+        .is_some_and(|(user, _)| user.contains(':'))
+    {
         redact(word)
     } else if super::scan_content(word.as_bytes()).is_some() {
         "***".to_owned()
@@ -168,12 +181,15 @@ mod tests {
     use crate::domain::SecretKind;
 
     fn found(n: usize) -> SyncError {
-        let f = Finding {
-            path: "a".into(),
-            kind: SecretKind::PrivateKey,
-            commit: None,
-        };
-        SyncError::SecretsFound(vec![f; n])
+        SyncError::SecretsFound(
+            (0..n)
+                .map(|i| Finding {
+                    path: format!("f{i}"),
+                    kind: SecretKind::PrivateKey,
+                    commit: None,
+                })
+                .collect(),
+        )
     }
 
     /// Review of #19, finding 4: git may repeat a URL, credentials and all.
@@ -185,14 +201,18 @@ mod tests {
             "fatal: repository \"https://me:hunter2@host/x\" not found".to_owned(),
             "remote: <https://hunter2@host/x>".to_owned(),
             "fatal: could not read from 'me:hunter2@host:dots'".to_owned(),
+            // Round 2, finding 3: quotes and brackets are valid in a password.
+            "fatal: unable to access 'https://me:hun'ter2@host/x/'".to_owned(),
+            "fatal: unable to access 'https://me:hun(ter2@host/x/'".to_owned(),
+            "fatal: repository \"https://hun)ter2@host/x\" not found".to_owned(),
             format!("remote: token {token} revoked"),
             "fatal: 'https://host/x?access_token=hunter2' not found".to_owned(),
         ] {
             let shown = SyncError::git("fetch", &said).to_string();
-            assert!(
-                !shown.contains("hunter2") && !shown.contains(&token),
-                "{shown}"
-            );
+            // No piece of the password either: a quote may have split it.
+            for piece in ["hun", "ter2", token.as_str()] {
+                assert!(!shown.contains(piece), "{shown}");
+            }
         }
         assert_eq!(
             SyncError::git(
@@ -222,6 +242,31 @@ mod tests {
         assert_eq!(
             SyncError::git("push", &format!("remote: {split}")).to_string(),
             "git push failed: remote: ***"
+        );
+    }
+
+    /// Round 2, finding 2: one file in several commits is one file.
+    #[test]
+    fn findings_are_counted_as_files() {
+        let at = |path: &str, commit: Option<&str>| Finding {
+            path: path.into(),
+            kind: SecretKind::PrivateKey,
+            commit: commit.map(str::to_owned),
+        };
+        let one = SyncError::SecretsFound(vec![
+            at("a/.env", Some("c1")),
+            at("a/.env", Some("c2")),
+            at("a/.env", None),
+        ]);
+        assert!(
+            one.to_string().contains(": 1 file looks like secrets"),
+            "{one}"
+        );
+        let two =
+            SyncError::SecretsFound(vec![at("a/.env", Some("c1")), at("b/id_rsa", Some("c1"))]);
+        assert!(
+            two.to_string().contains(": 2 files look like secrets"),
+            "{two}"
         );
     }
 

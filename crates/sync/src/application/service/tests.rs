@@ -441,12 +441,20 @@ fn commits_made_earlier_are_pushed() {
     assert_eq!(git.actions(), ["fetch", "push"]);
 }
 
+/// Review of #19, round 2, finding 1: a first push fetches too, so the
+/// old remote's branches, pruned, don't hide old commits from the scan.
 #[test]
-fn a_first_push_sets_the_upstream_without_fetching() {
+fn a_first_push_fetches_then_sets_the_upstream() {
     let (s, git) = service(repo(on_main(None, &[])));
     let report = s.push(&push(&[])).unwrap();
     assert!(report.pushed && report.set_upstream);
-    assert_eq!(git.actions(), ["push --set-upstream"]);
+    assert_eq!(git.actions(), ["fetch", "push --set-upstream"]);
+    let calls = git.calls();
+    let at = |c: &str| calls.iter().position(|x| x == c).unwrap();
+    assert!(
+        at("fetch") < at("outgoing"),
+        "pruned before the scan: {calls:?}"
+    );
 }
 
 #[test]
@@ -467,11 +475,11 @@ fn what_blocks_a_push_is_found_before_staging() {
     let mut behind = repo(on_main(Some((0, 0)), &[("a", ChangeKind::Modified)]));
     behind.fetched = Some(on_main(Some((1, 2)), &[("a", ChangeKind::Modified)]));
     for (git, blocked, actions) in [
-        (repo(detached), PushBlocked::Detached, vec![]),
+        (repo(detached), PushBlocked::Detached, vec!["fetch"]),
         (
             repo(on_main(None, &[("a", ChangeKind::Conflicted)])),
             PushBlocked::Conflicted(1),
-            vec![],
+            vec!["fetch"],
         ),
         (
             behind,

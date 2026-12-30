@@ -150,13 +150,13 @@ impl SyncRepository for SyncService {
         if self.git.remote()?.is_none() {
             return Err(SyncError::NoRemote);
         }
-        let mut status = self.git.status()?;
-        if status.upstream.is_some() {
-            // Fresh counts: a push behind its upstream would be refused
-            // after the commit is made.
-            self.git.fetch()?;
-            status = self.git.status()?;
-        }
+        // Always, a first push too: fresh counts (a push behind its
+        // upstream would be refused after the commit is made), and the old
+        // remote's branches pruned after `homr remote <url>`, so they don't
+        // hide old commits from the scan. An unreachable remote stops here,
+        // before anything is committed.
+        self.git.fetch()?;
+        let status = self.git.status()?;
         if let Some(blocked) = status.push_blocked() {
             return Err(SyncError::PushBlocked(blocked));
         }
