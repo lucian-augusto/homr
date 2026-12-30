@@ -69,7 +69,7 @@ pub enum ChangeKind {
     Conflicted,
 }
 
-/// Why `git pull --ff-only` can't go ahead.
+/// Why a fast-forward pull (fetch, then `merge --ff-only`) can't go ahead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullBlocked {
     /// `HEAD` isn't on a branch.
@@ -104,6 +104,37 @@ impl PullBlocked {
     }
 }
 
+/// Why `homr push` can't go ahead, before anything is staged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushBlocked {
+    /// `HEAD` isn't on a branch.
+    Detached,
+    /// Files with merge conflicts, still unresolved.
+    Conflicted(usize),
+    /// The upstream has commits this branch doesn't: a push would be
+    /// refused (`ahead` may be 0).
+    Behind { ahead: u32, behind: u32 },
+}
+
+impl PushBlocked {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Detached => PullBlocked::Detached.describe(),
+            Self::Conflicted(n) => PullBlocked::Conflicted(*n).describe(),
+            Self::Behind { ahead: 0, behind } => format!(
+                "the upstream has {} this branch doesn't: refresh first (homr refresh)",
+                count(*behind as usize, "commit")
+            ),
+            Self::Behind { ahead, behind } => format!(
+                "this branch and its upstream have diverged ({} here, {} there): merge or \
+                 rebase with git, then push",
+                count(*ahead as usize, "commit"),
+                count(*behind as usize, "commit")
+            ),
+        }
+    }
+}
+
 /// `1 thing`, `2 things`.
 fn count(n: usize, thing: &str) -> String {
     if n == 1 {
@@ -130,6 +161,30 @@ impl RepoStatus {
     /// Whether a fast-forward pull can go ahead, and if not, why. Changes
     /// not yet committed don't stop it: git refuses only if the pull would
     /// overwrite them, and says which.
+    /// Whether a push can go ahead: conflicts first, then a detached
+    /// `HEAD`, then an upstream with commits this branch lacks. No upstream
+    /// is fine: the push sets one.
+    pub fn push_blocked(&self) -> Option<PushBlocked> {
+        let conflicted = self
+            .changes
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Conflicted)
+            .count();
+        if conflicted > 0 {
+            return Some(PushBlocked::Conflicted(conflicted));
+        }
+        if self.branch.is_none() {
+            return Some(PushBlocked::Detached);
+        }
+        match &self.upstream {
+            Some(u) if u.behind > 0 => Some(PushBlocked::Behind {
+                ahead: u.ahead,
+                behind: u.behind,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn pull_blocked(&self) -> Option<PullBlocked> {
         let conflicted = self
             .changes
@@ -215,6 +270,57 @@ mod tests {
             Some(PullBlocked::Conflicted(2)),
             "a conflict first, whatever else"
         );
+    }
+
+    #[test]
+    fn what_stops_a_push() {
+        use ChangeKind::*;
+        let main = Some("main");
+        assert_eq!(status(main, Some((2, 0)), &[Modified]).push_blocked(), None);
+        assert_eq!(
+            status(main, None, &[Untracked]).push_blocked(),
+            None,
+            "no upstream: the push sets one"
+        );
+        assert_eq!(
+            status(main, Some((0, 1)), &[]).push_blocked(),
+            Some(PushBlocked::Behind {
+                ahead: 0,
+                behind: 1
+            })
+        );
+        assert_eq!(
+            status(None, None, &[Modified]).push_blocked(),
+            Some(PushBlocked::Detached)
+        );
+        assert_eq!(
+            status(None, Some((0, 1)), &[Modified, Conflicted]).push_blocked(),
+            Some(PushBlocked::Conflicted(1)),
+            "a conflict first, whatever else"
+        );
+    }
+
+    #[test]
+    fn why_a_push_is_blocked_reads_well() {
+        assert_eq!(
+            PushBlocked::Behind {
+                ahead: 0,
+                behind: 1
+            }
+            .describe(),
+            "the upstream has 1 commit this branch doesn't: refresh first (homr refresh)"
+        );
+        assert_eq!(
+            PushBlocked::Behind {
+                ahead: 2,
+                behind: 1
+            }
+            .describe(),
+            "this branch and its upstream have diverged (2 commits here, 1 commit there): merge \
+             or rebase with git, then push"
+        );
+        assert!(PushBlocked::Detached.describe().contains("check one out"));
+        assert!(PushBlocked::Conflicted(2).describe().starts_with("2 files"));
     }
 
     #[test]

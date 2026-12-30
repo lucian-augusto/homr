@@ -287,7 +287,7 @@ Rules (as in revu):
   altogether is reported as skipped. The adapter finds each part by its exact name among the
   directory's entries, never by opening the path, so a name written with the other form of an
   accent (macOS) is skipped too.
-- **Refresh** (`homr refresh`): `git pull --ff-only`, link what is new, and remove the links of
+- **Refresh** (`homr refresh`): fetch and fast-forward only, link what is new, and remove the links of
   files the pull deleted (found as `unlink` finds them; the list of files before the pull is a
   cross-check).
 
@@ -321,8 +321,14 @@ usual. Every call is built in one place (`sync/adapter/git_cli/command.rs`):
 | `homr clone <url>` | `git clone --no-recurse-submodules --end-of-options <url> <path>` |
 | `homr remote [<url>]` | `git remote get-url origin` / `git remote add|set-url origin --end-of-options <url>` |
 | `homr status` | `git status --porcelain=v2 --branch -z --untracked-files=all` |
-| `homr refresh` | `git pull --ff-only --no-recurse-submodules` |
-| `homr push` | status → secret scan → `git add --all` → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
+| `homr refresh` | status → `git fetch --no-recurse-submodules` → status → `git merge --ff-only @{upstream}` |
+| `homr push` | status → `git fetch` (if there is an upstream) → status → secret scan → `git add --all` of exactly the scanned paths (`--pathspec-from-file=- --pathspec-file-nul`, literal) → `git commit --file=-` → `git push [--set-upstream origin HEAD]` |
+
+Fetch and fast-forward are two steps rather than `git pull --ff-only`, so homr checks the fresh
+ahead/behind counts in between and says plainly when the branches have diverged. What needs no
+network (a conflict, a detached `HEAD`, no upstream) is checked before fetching. A push fetches first
+too, so a branch behind its upstream stops before a commit is made. Only the paths the scan saw are
+staged: a file created during the scan isn't swept in unscanned.
 
 ## 7. Security design
 

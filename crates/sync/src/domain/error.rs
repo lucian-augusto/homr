@@ -3,12 +3,46 @@
 
 use homr_kernel::text;
 
+use super::{Finding, PullBlocked, PushBlocked};
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SyncError {
     #[error("remote {url} is refused: {reason}")]
     InvalidRemote { url: String, reason: &'static str },
     #[error("commit message refused: {0}")]
     InvalidMessage(&'static str),
+    #[error(
+        "the dotfiles folder isn't a git repository yet: run `homr init`, or `homr clone <url>`"
+    )]
+    NotARepository,
+    #[error("the dotfiles folder is already a git repository: nothing was cloned")]
+    AlreadyARepository,
+    #[error("the repository has no remote yet: set one with `homr remote <url>`")]
+    NoRemote,
+    #[error("can't pull: {}", .0.describe())]
+    PullBlocked(PullBlocked),
+    #[error("can't push: {}", .0.describe())]
+    PushBlocked(PushBlocked),
+    /// Nothing was staged. The findings are listed by the caller.
+    #[error(
+        "push stopped, nothing was staged: {} like secrets (let one through with --allow-secret <path>)",
+        files_look(.0.len())
+    )]
+    SecretsFound(Vec<Finding>),
+    /// git refused or failed; `detail` is what it said, filtered.
+    #[error("git {action} failed: {detail}")]
+    Git {
+        action: &'static str,
+        detail: String,
+    },
+}
+
+fn files_look(n: usize) -> String {
+    if n == 1 {
+        "1 file looks".to_owned()
+    } else {
+        format!("{n} files look")
+    }
 }
 
 impl SyncError {
@@ -21,6 +55,20 @@ impl SyncError {
             reason,
         }
     }
+
+    /// `detail` (git's own words) is filtered here.
+    pub fn git(action: &'static str, detail: &str) -> Self {
+        Self::Git {
+            action,
+            detail: text::plain(detail.trim()),
+        }
+    }
+}
+
+/// A remote as git has it (it may have been set by hand, credentials and
+/// all), safe to print: filtered, then redacted as a refused URL is.
+pub fn shown_remote(url: &str) -> String {
+    redact(&text::plain(url))
 }
 
 /// `url` safe to print. Its address's user part (a user, a password, a
@@ -77,4 +125,36 @@ fn redact(url: &str) -> String {
         return TOKEN.to_owned();
     }
     shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::SecretKind;
+
+    fn found(n: usize) -> SyncError {
+        let f = Finding {
+            path: "a".into(),
+            kind: SecretKind::PrivateKey,
+        };
+        SyncError::SecretsFound(vec![f; n])
+    }
+
+    #[test]
+    fn messages_count_and_filter() {
+        assert!(found(1).to_string().contains(": 1 file looks like secrets"));
+        assert!(found(3).to_string().contains(": 3 files look like secrets"));
+        assert_eq!(
+            SyncError::git("push", "  remote: \u{1b}]0;x\u{7}hi\n").to_string(),
+            "git push failed: remote: ]0;xhi"
+        );
+        assert_eq!(
+            SyncError::PullBlocked(PullBlocked::NoUpstream).to_string(),
+            format!("can't pull: {}", PullBlocked::NoUpstream.describe())
+        );
+        assert_eq!(
+            SyncError::PushBlocked(PushBlocked::Detached).to_string(),
+            format!("can't push: {}", PushBlocked::Detached.describe())
+        );
+    }
 }
