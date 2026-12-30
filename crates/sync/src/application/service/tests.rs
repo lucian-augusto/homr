@@ -111,20 +111,19 @@ impl GitRepository for FakeGit {
         &self,
         files: &[CommittedFile],
         max: usize,
-    ) -> Result<Vec<Option<Vec<u8>>>, SyncError> {
+        each: &mut dyn FnMut(usize, &[u8]),
+    ) -> Result<(), SyncError> {
         let named: Vec<String> = files
             .iter()
             .map(|f| format!("{}:{}", f.commit, f.path))
             .collect();
         self.call("read_committed", format!("{} {max}", named.join(",")))?;
-        Ok(files
-            .iter()
-            .map(|f| {
-                self.committed
-                    .get(&(f.commit.clone(), f.path.clone()))
-                    .map(|c| c[..c.len().min(max)].to_vec())
-            })
-            .collect())
+        for (i, f) in files.iter().enumerate() {
+            if let Some(c) = self.committed.get(&(f.commit.clone(), f.path.clone())) {
+                each(i, &c[..c.len().min(max)]);
+            }
+        }
+        Ok(())
     }
 
     fn stage(&self, paths: &[String]) -> Result<(), SyncError> {
@@ -151,6 +150,7 @@ fn on_main(upstream: Option<(u32, u32)>, changes: &[(&str, ChangeKind)]) -> Repo
         upstream: upstream.map(|(ahead, behind)| Upstream {
             name: "origin/main".into(),
             remote: ORIGIN.into(),
+            gone: false,
             ahead,
             behind,
         }),
@@ -629,11 +629,28 @@ fn only_changes_with_an_unstaged_part_are_staged() {
 #[test]
 fn an_upstream_gone_after_the_fetch_is_pushed_to_again() {
     let mut git = repo(on_main(Some((0, 0)), &[]));
-    git.fetched = Some(on_main(None, &[]));
+    let mut fetched = on_main(Some((0, 0)), &[]);
+    fetched.upstream.as_mut().unwrap().gone = true;
+    git.fetched = Some(fetched);
     git.outgoing = vec![committed("c1", "kitty/kitty.conf")];
     let (s, git) = service(git);
     let report = s.push(&push(&[])).unwrap();
-    assert!(report.pushed && report.set_upstream);
-    assert_eq!(git.actions(), ["fetch", "push --set-upstream"]);
+    assert!(
+        report.pushed && !report.set_upstream,
+        "to the upstream's branch"
+    );
+    assert_eq!(git.actions(), ["fetch", "push"]);
     assert!(git.calls().contains(&"outgoing".to_owned()));
+}
+
+/// Review of #21, finding 4: a gone upstream on `origin` is pushed to
+/// again, even with nothing new: the push makes it.
+#[test]
+fn a_gone_upstream_is_pushed_to_again() {
+    let mut status = on_main(Some((0, 0)), &[]);
+    status.upstream.as_mut().unwrap().gone = true;
+    let (s, git) = service(repo(status));
+    let report = s.push(&push(&[])).unwrap();
+    assert!(report.pushed && !report.set_upstream, "{report:?}");
+    assert_eq!(git.actions(), ["fetch", "push"]);
 }

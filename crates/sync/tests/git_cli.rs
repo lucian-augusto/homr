@@ -26,12 +26,20 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
+        Self::with_config("")
+    }
+
+    /// With more of git's configuration (`extra`, as in a config file).
+    fn with_config(extra: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("gitconfig");
         fs::write(
             &config,
-            "[user]\n\tname = Tester\n\temail = t@example.com\n\
-             [init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n",
+            format!(
+                "[user]\n\tname = Tester\n\temail = t@example.com\n\
+                 [init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n\
+                 [protocol \"file\"]\n\tallow = always\n{extra}"
+            ),
         )
         .unwrap();
         let mut env: Vec<(OsString, OsString)> = vec![
@@ -366,7 +374,8 @@ fn after_switching_remotes_the_new_one_gets_everything() {
     let new = lab.bare("new.git");
     s.set_remote(&url(&new)).unwrap();
     let report = s.push(&PushRequest::default()).unwrap();
-    assert!(report.pushed && report.set_upstream, "{report:?}");
+    // The old upstream is gone once pruned: the push makes it again there.
+    assert!(report.pushed && !report.set_upstream, "{report:?}");
     assert_eq!(lab.files_in(&new), ["a", "b"]);
 }
 
@@ -436,7 +445,9 @@ fn committed_files_are_read_as_committed_links_not_at_all() {
     files.sort_by(|x, y| x.path.cmp(&y.path));
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["big", "link", "renamed"], "a rename as an addition");
-    let read = git.read_committed(&files, 10).unwrap();
+    let mut read = vec![None; files.len()];
+    git.read_committed(&files, 10, &mut |i, start| read[i] = Some(start.to_vec()))
+        .unwrap();
     assert_eq!(
         read[0].as_deref(),
         Some(&b"xxxxxxxxxx"[..]),
@@ -481,10 +492,38 @@ fn a_file_name_that_isnt_utf8_stops_the_push() {
     let lab = Lab::new();
     let (repo, _, s) = lab.synced();
     fs::write(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe9")), "x").unwrap();
-    assert!(matches!(
-        s.push(&PushRequest::default()),
-        Err(SyncError::NotUtf8 { .. })
-    ));
+    let e = s.push(&PushRequest::default()).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            SyncError::NotUtf8 {
+                what: "file name",
+                ..
+            }
+        ),
+        "{e}"
+    );
+
+    // Tracked, then renamed: the old name comes back until the rename is
+    // committed, which the advice says.
+    lab.git(&repo, &["add", "."]);
+    lab.git(&repo, &["commit", "-qm", "bad name"]);
+    let out = Command::new("git")
+        .env_clear()
+        .envs(lab.env.iter().cloned())
+        .arg("-C")
+        .arg(&repo)
+        .arg("mv")
+        .arg(std::ffi::OsStr::from_bytes(b"caf\xe9"))
+        .arg("cafe")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let e = s.push(&PushRequest::default()).unwrap_err().to_string();
+    assert!(e.contains("rename it with git and commit that"), "{e}");
+    lab.git(&repo, &["commit", "-qm", "rename"]);
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed, "{report:?}");
 }
 
 /// Pushes always go to `origin`, to the branch the upstream names there,
@@ -518,4 +557,208 @@ fn a_link_s_target_is_not_scanned() {
     std::os::unix::fs::symlink(&outside, repo.join("link")).unwrap();
     assert!(s.push(&PushRequest::default()).unwrap().pushed);
     assert_eq!(lab.files_in(&origin), ["a", "b", "link"]);
+}
+
+// --- Review of #21 ------------------------------------------------------------
+
+/// Finding 1: `submodule.recurse` doesn't make the push send a
+/// submodule's commits, which nobody scanned.
+#[test]
+fn a_push_never_pushes_submodules() {
+    let lab = Lab::with_config("[submodule]\n\trecurse = true\n");
+    let sub_remote = lab.bare("sub.git");
+    let sub = lab.path("sub");
+    fs::create_dir(&sub).unwrap();
+    lab.git(&sub, &["init", "-q"]);
+    write(&sub, "s", "s");
+    lab.git(&sub, &["add", "s"]);
+    lab.git(&sub, &["commit", "-qm", "s"]);
+    lab.git(&sub, &["push", "-q", sub_remote.to_str().unwrap(), "main"]);
+
+    let (repo, _, s) = lab.synced();
+    lab.git(
+        &repo,
+        &[
+            "submodule",
+            "-q",
+            "add",
+            sub_remote.to_str().unwrap(),
+            "plugin",
+        ],
+    );
+    lab.git(&repo, &["commit", "-qm", "add plugin"]);
+    s.push(&PushRequest::default()).unwrap();
+    let inner = repo.join("plugin");
+    write(&inner, "t", "a new commit in the submodule");
+    lab.git(&inner, &["add", "t"]);
+    lab.git(&inner, &["commit", "-qm", "t"]);
+    let before = lab.git(&sub_remote, &["rev-parse", "main"]);
+    s.push(&PushRequest::default()).unwrap();
+    assert_eq!(lab.git(&sub_remote, &["rev-parse", "main"]), before);
+}
+
+/// Finding 2: an empty list stages nothing, not everything.
+#[test]
+fn staging_nothing_stages_nothing() {
+    let lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    write(&repo, "created-during-the-scan", "x");
+    lab.cli(&repo).stage(&[]).unwrap();
+    assert!(
+        lab.git(&repo, &["diff", "--cached", "--name-only"])
+            .is_empty()
+    );
+}
+
+/// Finding 3: a replacement can't hide a commit from the scan.
+#[test]
+fn a_replaced_commit_is_scanned_as_it_is() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    write(&repo, "gh/config.yml", &token());
+    lab.git(&repo, &["add", "."]);
+    lab.git(&repo, &["commit", "-qm", "bad"]);
+    let bad = lab.git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    lab.git(&repo, &["rm", "-q", "--cached", "gh/config.yml"]);
+    write(&repo, "clean", "x");
+    lab.git(&repo, &["add", "clean"]);
+    lab.git(&repo, &["commit", "-q", "--amend", "-m", "clean"]);
+    let clean = lab.git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    lab.git(&repo, &["reset", "-q", "--hard", &bad]);
+    lab.git(&repo, &["replace", &bad, &clean]);
+    // Working tree and index as the replacement has them: only the commit
+    // holds the token.
+    lab.git(&repo, &["reset", "-q", "--hard"]);
+    assert!(matches!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::SecretsFound(_))
+    ));
+    assert_eq!(lab.files_in(&origin), ["a", "b"], "nothing sent");
+}
+
+/// Finding 4: a gone upstream on another remote still blocks; one on
+/// `origin` is made again.
+#[test]
+fn a_gone_upstream_keeps_its_remote() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    let fork = lab.bare("fork.git");
+    lab.git(&repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    lab.git(&repo, &["checkout", "-q", "-b", "laptop"]);
+    lab.git(&repo, &["push", "-q", "-u", "fork", "laptop"]);
+    lab.git(&fork, &["branch", "-q", "-D", "laptop"]);
+    lab.git(&repo, &["fetch", "-q", "--prune", "fork"]);
+    let u = s.status().unwrap().upstream.unwrap();
+    assert!(u.gone && u.remote == "fork", "{u:?}");
+    assert_eq!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::PushBlocked(PushBlocked::NotOrigin {
+            remote: "fork".into()
+        }))
+    );
+
+    lab.git(&repo, &["checkout", "-q", "main"]);
+    lab.git(&origin, &["branch", "-q", "-m", "main", "renamed"]);
+    assert_eq!(
+        s.pull(),
+        Err(SyncError::PullBlocked(PullBlocked::Gone {
+            name: "origin/main".into()
+        }))
+    );
+    let report = s.push(&PushRequest::default()).unwrap();
+    assert!(report.pushed && !report.set_upstream, "{report:?}");
+    assert_eq!(lab.files_in(&origin), ["a", "b"], "main made again");
+}
+
+/// Finding 5: a blob several files share is handed to each of them.
+#[test]
+fn a_shared_blob_reaches_every_file_that_holds_it() {
+    let lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    write(&repo, "one", "same");
+    write(&repo, "two", "same");
+    lab.git(&repo, &["add", "."]);
+    lab.git(&repo, &["commit", "-qm", "twins"]);
+    let git = lab.cli(&repo);
+    let files = git.outgoing().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].blob, files[1].blob);
+    let mut got = Vec::new();
+    git.read_committed(&files, 100, &mut |i, start| got.push((i, start.to_vec())))
+        .unwrap();
+    got.sort();
+    assert_eq!(got, [(0, b"same".to_vec()), (1, b"same".to_vec())]);
+}
+
+/// Optional: a blob git can't find is an error, not a file skipped.
+#[test]
+fn a_missing_blob_is_an_error() {
+    let lab = Lab::new();
+    let (repo, _, _) = lab.synced();
+    let missing = homr_sync::domain::CommittedFile {
+        commit: "c".into(),
+        path: "gone".into(),
+        blob: Some("1".repeat(40)),
+    };
+    let e = lab
+        .cli(&repo)
+        .read_committed(&[missing], 10, &mut |_, _| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.starts_with("git cat-file failed: git can't read the blob"),
+        "{e}"
+    );
+}
+
+/// Finding 6: a push URL of its own would keep pushes on the old remote.
+#[test]
+fn a_separate_push_url_is_refused_when_switching() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    lab.git(
+        &repo,
+        &["config", "remote.origin.pushurl", origin.to_str().unwrap()],
+    );
+    assert_eq!(
+        s.set_remote(&url(&lab.bare("new.git"))),
+        Err(SyncError::SeparatePushUrl)
+    );
+    assert_eq!(
+        s.remote().unwrap().as_deref(),
+        Some(origin.to_str().unwrap())
+    );
+}
+
+/// Finding 7: whatever `clone.defaultRemoteName` says, the clone's remote
+/// is origin.
+#[test]
+fn a_clone_s_remote_is_origin() {
+    let lab = Lab::with_config("[clone]\n\tdefaultRemoteName = upstream\n");
+    let (_, origin, _) = lab.synced();
+    let copy = lab.path("copy");
+    let s = lab.service(&copy);
+    s.clone_remote(&url(&origin)).unwrap();
+    assert_eq!(lab.git(&copy, &["remote"]).trim(), "origin");
+    assert_eq!(s.pull(), Ok(Pulled::UpToDate));
+}
+
+/// Finding 8: a repository cloned inside isn't committed as an empty link.
+#[test]
+fn a_nested_repository_blocks_the_push() {
+    let lab = Lab::new();
+    let (repo, origin, s) = lab.synced();
+    let plugin = repo.join("nvim/plugin");
+    fs::create_dir_all(&plugin).unwrap();
+    lab.git(&plugin, &["init", "-q"]);
+    write(&plugin, "p.lua", "x");
+    lab.git(&plugin, &["add", "."]);
+    lab.git(&plugin, &["commit", "-qm", "p"]);
+    assert_eq!(
+        s.push(&PushRequest::default()),
+        Err(SyncError::PushBlocked(PushBlocked::Nested {
+            path: "nvim/plugin/".into()
+        }))
+    );
+    assert_eq!(lab.files_in(&origin), ["a", "b"]);
 }

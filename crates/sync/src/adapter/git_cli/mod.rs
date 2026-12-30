@@ -114,20 +114,36 @@ impl GitRepository for GitCli {
     }
 
     fn set_remote(&self, url: &RemoteUrl) -> Result<(), SyncError> {
+        // `remote set-url` leaves a push URL alone: pushes would still go
+        // to the old remote.
+        let push_urls = self.git.output(
+            "config",
+            self.git.command(true, &command::push_urls()),
+            None,
+        )?;
+        match push_urls.status.code() {
+            Some(0) => return Err(SyncError::SeparatePushUrl),
+            Some(1) => {}
+            _ => return Err(command::failed("config", &push_urls)),
+        }
         let add = self.remote()?.is_none();
         self.run("remote", &command::set_remote(url, add)).map(drop)
     }
 
     fn status(&self) -> Result<RepoStatus, SyncError> {
         let parsed = parse::status(&self.run("status", &command::status())?)?;
+        // The remote comes from the branch's settings, so a gone upstream
+        // is still known to be another remote's.
         let upstream = match (&parsed.branch, parsed.upstream) {
-            (Some(branch), Some((name, ahead, behind))) => {
+            (Some(branch), Some((name, counts))) => {
                 let (remote, _) = self.upstream_of(&format!("refs/heads/{branch}"))?;
+                let (ahead, behind) = counts.unwrap_or_default();
                 Some(Upstream {
                     name,
                     remote,
                     ahead,
                     behind,
+                    gone: counts.is_none(),
                 })
             }
             _ => None,
@@ -196,16 +212,21 @@ impl GitRepository for GitCli {
         &self,
         files: &[CommittedFile],
         max: usize,
-    ) -> Result<Vec<Option<Vec<u8>>>, SyncError> {
-        let blobs: Vec<&str> = files.iter().filter_map(|f| f.blob.as_deref()).collect();
-        let mut read = self.read_blobs(&blobs, max)?.into_iter();
-        Ok(files
-            .iter()
-            .map(|f| f.blob.as_ref().and_then(|_| read.next().flatten()))
-            .collect())
+        each: &mut dyn FnMut(usize, &[u8]),
+    ) -> Result<(), SyncError> {
+        let (blobs, holders) = unique_blobs(files);
+        self.read_blobs(&blobs, max, &mut |b, start| {
+            for &i in &holders[b] {
+                each(i, start);
+            }
+        })
     }
 
     fn stage(&self, paths: &[String]) -> Result<(), SyncError> {
+        // An empty list would mean "everything" to `git add --all`.
+        if paths.is_empty() {
+            return Ok(());
+        }
         self.git
             .run(
                 "add",
@@ -237,13 +258,40 @@ impl GitRepository for GitCli {
     }
 }
 
+/// Each blob id once, in order, and the files (by index) that hold it.
+fn unique_blobs(files: &[CommittedFile]) -> (Vec<&str>, Vec<Vec<usize>>) {
+    let mut blobs: Vec<&str> = Vec::new();
+    let mut holders: Vec<Vec<usize>> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for (i, blob) in files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| Some((i, f.blob.as_deref()?)))
+    {
+        let b = *at.entry(blob).or_insert_with(|| {
+            blobs.push(blob);
+            holders.push(Vec::new());
+            blobs.len() - 1
+        });
+        holders[b].push(i);
+    }
+    (blobs, holders)
+}
+
 impl GitCli {
-    /// The first `max` bytes of each blob, read by one `git cat-file
-    /// --batch` as it streams: a large file is skipped through, not held.
-    fn read_blobs(&self, blobs: &[&str], max: usize) -> Result<Vec<Option<Vec<u8>>>, SyncError> {
+    /// The first `max` bytes of each blob, handed to `each` with its index
+    /// as one `git cat-file --batch` streams it: a large file is skipped
+    /// through, and no start is held past its turn. A blob git can't find
+    /// is an error.
+    fn read_blobs(
+        &self,
+        blobs: &[&str],
+        max: usize,
+        each: &mut dyn FnMut(usize, &[u8]),
+    ) -> Result<(), SyncError> {
         const ACTION: &str = "cat-file";
         if blobs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let broken = |e: std::io::Error| SyncError::git(ACTION, &e.to_string());
         let mut cmd = self.git.command(true, &command::read_blobs());
@@ -258,41 +306,78 @@ impl GitCli {
         let writer = child.stdin.take().map(|mut stdin| {
             std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input))
         });
-        let mut starts = Vec::with_capacity(blobs.len());
-        if let Some(stdout) = child.stdout.take() {
-            let mut out = BufReader::new(stdout);
-            for _ in blobs {
-                let mut header = String::new();
-                out.read_line(&mut header).map_err(broken)?;
-                let size = match header.trim_end().rsplit_once(' ') {
-                    Some((id_type, size)) if id_type.ends_with(" blob") => size.parse::<u64>().ok(),
-                    _ => None,
-                };
-                let Some(size) = size else {
-                    // Missing, or not a blob: nothing to read but the line.
-                    starts.push(None);
-                    continue;
-                };
-                let mut start = Vec::new();
-                (&mut out)
-                    .take(size.min(max as u64))
-                    .read_to_end(&mut start)
-                    .map_err(broken)?;
-                let rest = size.saturating_sub(start.len() as u64) + 1; // and its `\n`
-                std::io::copy(&mut (&mut out).take(rest), &mut std::io::sink()).map_err(broken)?;
-                starts.push(Some(start));
-            }
+        let read = child
+            .stdout
+            .take()
+            .ok_or_else(|| SyncError::git(ACTION, "no output"))
+            .and_then(|stdout| {
+                let mut out = BufReader::new(stdout);
+                for (b, blob) in blobs.iter().enumerate() {
+                    let mut header = String::new();
+                    out.read_line(&mut header).map_err(broken)?;
+                    let size = match header.trim_end().rsplit_once(' ') {
+                        Some((id_type, size)) if id_type.ends_with(" blob") => {
+                            size.parse::<u64>().ok()
+                        }
+                        _ => None,
+                    };
+                    let Some(size) = size else {
+                        return Err(SyncError::git(
+                            ACTION,
+                            &format!("git can't read the blob {blob}: {}", header.trim_end()),
+                        ));
+                    };
+                    let mut start = Vec::new();
+                    (&mut out)
+                        .take(size.min(max as u64))
+                        .read_to_end(&mut start)
+                        .map_err(broken)?;
+                    each(b, &start);
+                    let rest = size.saturating_sub(start.len() as u64) + 1; // and its `\n`
+                    std::io::copy(&mut (&mut out).take(rest), &mut std::io::sink())
+                        .map_err(broken)?;
+                }
+                Ok(())
+            });
+        // Stop git only if reading went wrong; otherwise it ends on its own.
+        if read.is_err() {
+            let _ = child.kill();
         }
         let output = child.wait_with_output().map_err(broken)?;
         if let Some(writer) = writer {
             let _ = writer.join();
         }
+        read?;
         if !output.status.success() {
             return Err(command::failed(ACTION, &output));
         }
-        if starts.len() != blobs.len() {
-            return Err(SyncError::git(ACTION, "git gave fewer blobs than asked"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, blob: Option<&str>) -> CommittedFile {
+        CommittedFile {
+            commit: "c".into(),
+            path: path.into(),
+            blob: blob.map(str::to_owned),
         }
-        Ok(starts)
+    }
+
+    /// Review of #21, finding 5: a blob several files share is read once.
+    #[test]
+    fn each_blob_is_read_once_for_every_file_that_holds_it() {
+        let files = [
+            file("a", Some("b1")),
+            file("link", None),
+            file("b", Some("b2")),
+            file("a-again", Some("b1")),
+        ];
+        let (blobs, holders) = unique_blobs(&files);
+        assert_eq!(blobs, ["b1", "b2"]);
+        assert_eq!(holders, [vec![0, 3], vec![2]]);
     }
 }

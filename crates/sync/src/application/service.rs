@@ -57,22 +57,16 @@ impl SyncService {
                 });
             }
         }
-        // Names first; the rest read in one go, in order.
+        // Names first; the rest read in one go, each start scanned as it
+        // comes, then let go.
         let files = self.git.outgoing()?;
         let mut kinds: Vec<Option<SecretKind>> = files.iter().map(|f| scan_name(&f.path)).collect();
-        let unnamed: Vec<CommittedFile> = files
-            .iter()
-            .zip(&kinds)
-            .filter(|(_, kind)| kind.is_none())
-            .map(|(f, _)| f.clone())
-            .collect();
-        let mut starts = self.git.read_committed(&unnamed, MAX_SCAN)?.into_iter();
-        for kind in kinds.iter_mut().filter(|k| k.is_none()) {
-            *kind = starts
-                .next()
-                .flatten()
-                .and_then(|start| scan_content(&start));
-        }
+        let unnamed: Vec<usize> = (0..files.len()).filter(|&i| kinds[i].is_none()).collect();
+        let to_read: Vec<CommittedFile> = unnamed.iter().map(|&i| files[i].clone()).collect();
+        self.git
+            .read_committed(&to_read, MAX_SCAN, &mut |i, start| {
+                kinds[unnamed[i]] = scan_content(start);
+            })?;
         for (file, kind) in files.into_iter().zip(kinds) {
             if let Some(kind) = kind {
                 findings.push(Finding {
@@ -205,7 +199,9 @@ impl SyncRepository for SyncService {
         }
         let set_upstream = status.upstream.is_none();
         let ahead = status.upstream.as_ref().map_or(0, |u| u.ahead);
-        let pushed = committed > 0 || ahead > 0 || set_upstream;
+        // A gone upstream is made again by the push, commits or not.
+        let gone = status.upstream.as_ref().is_some_and(|u| u.gone);
+        let pushed = committed > 0 || ahead > 0 || set_upstream || gone;
         if pushed {
             self.git.push(set_upstream)?;
         }

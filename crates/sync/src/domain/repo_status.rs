@@ -28,6 +28,9 @@ pub struct Upstream {
     pub ahead: u32,
     /// Commits there that this branch lacks.
     pub behind: u32,
+    /// The remote no longer has it (a fetch pruned it): no counts, and a
+    /// push makes it again.
+    pub gone: bool,
 }
 
 impl Upstream {
@@ -105,6 +108,8 @@ pub enum PullBlocked {
     /// The branch follows a remote other than `origin`, which homr doesn't
     /// fetch: its counts would be stale.
     NotOrigin { remote: String },
+    /// The upstream is gone from the remote: nothing to pull.
+    Gone { name: String },
 }
 
 impl PullBlocked {
@@ -129,6 +134,10 @@ impl PullBlocked {
                  point the branch at {ORIGIN:?}, or use git",
                 text::plain(remote)
             ),
+            Self::Gone { name } => format!(
+                "the upstream {:?} is gone from the remote: push to make it again (homr push)",
+                text::plain(name)
+            ),
         }
     }
 }
@@ -145,6 +154,9 @@ pub enum PushBlocked {
     Behind { ahead: u32, behind: u32 },
     /// The branch follows a remote other than `origin`.
     NotOrigin { remote: String },
+    /// An untracked folder that is a git repository of its own (a plugin
+    /// cloned in place): git would commit only a link to it, not its files.
+    Nested { path: String },
 }
 
 impl PushBlocked {
@@ -156,6 +168,11 @@ impl PushBlocked {
                 remote: remote.clone(),
             }
             .describe(),
+            Self::Nested { path } => format!(
+                "{:?} is a git repository of its own: git would save only a link to it, not \
+                 its files. Make it a submodule, or remove its .git, then push",
+                text::plain(path.trim_end_matches('/'))
+            ),
             Self::Behind { ahead: 0, behind } => format!(
                 "the upstream has {} this branch doesn't: refresh first (homr refresh)",
                 count(*behind as usize, "commit")
@@ -208,11 +225,21 @@ impl RepoStatus {
         if self.branch.is_none() {
             return Some(PushBlocked::Detached);
         }
+        // git lists an untracked repository as its folder, with a `/`.
+        if let Some(nested) = self
+            .changes
+            .iter()
+            .find(|c| c.kind == ChangeKind::Untracked && c.path.ends_with('/'))
+        {
+            return Some(PushBlocked::Nested {
+                path: nested.path.clone(),
+            });
+        }
         match &self.upstream {
             Some(u) if u.remote != ORIGIN => Some(PushBlocked::NotOrigin {
                 remote: u.remote.clone(),
             }),
-            Some(u) if u.behind > 0 => Some(PushBlocked::Behind {
+            Some(u) if !u.gone && u.behind > 0 => Some(PushBlocked::Behind {
                 ahead: u.ahead,
                 behind: u.behind,
             }),
@@ -240,6 +267,9 @@ impl RepoStatus {
             Some(u) if u.remote != ORIGIN => Some(PullBlocked::NotOrigin {
                 remote: u.remote.clone(),
             }),
+            Some(u) if u.gone => Some(PullBlocked::Gone {
+                name: u.name.clone(),
+            }),
             Some(u) if u.ahead > 0 && u.behind > 0 => Some(PullBlocked::Diverged {
                 ahead: u.ahead,
                 behind: u.behind,
@@ -263,6 +293,7 @@ mod tests {
             upstream: upstream.map(|(ahead, behind)| Upstream {
                 name: "origin/main".into(),
                 remote: ORIGIN.into(),
+                gone: false,
                 ahead,
                 behind,
             }),
@@ -363,6 +394,55 @@ mod tests {
             said.starts_with("the branch follows the remote \"[2Jfork\""),
             "{said}"
         );
+    }
+
+    /// Review of #21, findings 4 and 8.
+    #[test]
+    fn a_gone_upstream_and_a_nested_repository() {
+        let mut s = status(Some("main"), Some((0, 0)), &[]);
+        s.upstream.as_mut().unwrap().gone = true;
+        assert_eq!(
+            s.pull_blocked(),
+            Some(PullBlocked::Gone {
+                name: "origin/main".into()
+            })
+        );
+        assert_eq!(s.push_blocked(), None, "the push makes it again");
+        s.upstream.as_mut().unwrap().remote = "fork".into();
+        assert_eq!(
+            s.push_blocked(),
+            Some(PushBlocked::NotOrigin {
+                remote: "fork".into()
+            }),
+            "gone, but still another remote's"
+        );
+        assert_eq!(
+            s.pull_blocked(),
+            Some(PullBlocked::NotOrigin {
+                remote: "fork".into()
+            })
+        );
+
+        let mut s = status(
+            Some("main"),
+            Some((0, 0)),
+            &[ChangeKind::Untracked, ChangeKind::Untracked],
+        );
+        s.changes[1].path = "nvim/plugin/".into();
+        let blocked = s.push_blocked().unwrap();
+        assert_eq!(
+            blocked,
+            PushBlocked::Nested {
+                path: "nvim/plugin/".into()
+            }
+        );
+        assert!(
+            blocked
+                .describe()
+                .starts_with("\"nvim/plugin\" is a git repository of its own")
+        );
+        s.changes[1].path = "nvim/plugin".into();
+        assert_eq!(s.push_blocked(), None, "a file, untracked");
     }
 
     #[test]

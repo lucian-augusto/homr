@@ -1,5 +1,6 @@
 //! Every git command homr runs is built here (`docs/ARCHITECTURE.md` §6):
-//! each starts `git -c protocol.ext.allow=never`, works on the repository
+//! each starts `git -c protocol.ext.allow=never --no-replace-objects` (so
+//! the history scanned is the history pushed), works on the repository
 //! by `-C <repository>` (`init` and `clone`, which make it, by its path),
 //! puts URLs, paths and revisions after `--end-of-options`, and runs with
 //! git's redirecting variables taken out of the environment.
@@ -62,7 +63,14 @@ pub(super) fn init(repo: &Path) -> Vec<OsString> {
 }
 
 pub(super) fn clone(url: &RemoteUrl, repo: &Path) -> Vec<OsString> {
-    let mut a = args(["clone", "--no-recurse-submodules", "--end-of-options"]);
+    // `--origin`: whatever `clone.defaultRemoteName` says, homr's is origin.
+    let mut a = args([
+        "clone",
+        "--no-recurse-submodules",
+        "--origin",
+        ORIGIN,
+        "--end-of-options",
+    ]);
     a.push(url.as_str().into());
     a.push(repo.into());
     a
@@ -71,6 +79,11 @@ pub(super) fn clone(url: &RemoteUrl, repo: &Path) -> Vec<OsString> {
 /// Exits 1, with nothing, if there is no `origin`.
 pub(super) fn remote_url() -> Vec<OsString> {
     args(["config", "--get", "remote.origin.url"])
+}
+
+/// Exits 1, with nothing, if `origin` has no push URL of its own.
+pub(super) fn push_urls() -> Vec<OsString> {
+    args(["config", "--get-all", "remote.origin.pushurl"])
 }
 
 pub(super) fn set_remote(url: &RemoteUrl, add: bool) -> Vec<OsString> {
@@ -179,15 +192,28 @@ pub(super) fn commit() -> Vec<OsString> {
 }
 
 /// To `origin` always: `HEAD` to the upstream's branch there, or, for a
-/// first push, to a branch of its name, which becomes the upstream.
+/// first push, to a branch of its name, which becomes the upstream. Never
+/// the submodules (`submodule.recurse` would push theirs, unscanned).
 pub(super) fn push(upstream_branch: Option<&str>) -> Vec<OsString> {
     match upstream_branch {
         Some(branch) => {
-            let mut a = args(["push", "--end-of-options", ORIGIN]);
+            let mut a = args([
+                "push",
+                "--no-recurse-submodules",
+                "--end-of-options",
+                ORIGIN,
+            ]);
             a.push(format!("HEAD:{branch}").into());
             a
         }
-        None => args(["push", "--set-upstream", "--end-of-options", ORIGIN, "HEAD"]),
+        None => args([
+            "push",
+            "--no-recurse-submodules",
+            "--set-upstream",
+            "--end-of-options",
+            ORIGIN,
+            "HEAD",
+        ]),
     }
 }
 
@@ -211,13 +237,14 @@ impl Git {
         &self.repo
     }
 
-    /// `git -c protocol.ext.allow=never [-C <repository>] <args>`, nothing on
+    /// `git -c protocol.ext.allow=never --no-replace-objects [-C
+    /// <repository>] <args>`, nothing on
     /// stdin unless given, its output captured.
     pub(super) fn command(&self, in_repo: bool, args: &[OsString]) -> Command {
         let mut c = Command::new("git");
         c.env_clear()
             .envs(self.env.iter().map(|(k, v)| (k, v)))
-            .args(["-c", "protocol.ext.allow=never"]);
+            .args(["-c", "protocol.ext.allow=never", "--no-replace-objects"]);
         if in_repo {
             c.arg("-C").arg(&self.repo);
         }
@@ -320,12 +347,18 @@ mod tests {
     fn every_command_refuses_ext_and_works_on_the_repository() {
         let git = Git::new("/home/u/dotfiles".into(), []);
         assert_eq!(
-            full(&git, true, &status())[..4],
-            ["-c", "protocol.ext.allow=never", "-C", "/home/u/dotfiles"]
+            full(&git, true, &status())[..5],
+            [
+                "-c",
+                "protocol.ext.allow=never",
+                "--no-replace-objects",
+                "-C",
+                "/home/u/dotfiles"
+            ]
         );
         assert_eq!(
-            full(&git, false, &init(Path::new("/home/u/dotfiles")))[..2],
-            ["-c", "protocol.ext.allow=never"]
+            full(&git, false, &init(Path::new("/home/u/dotfiles")))[..3],
+            ["-c", "protocol.ext.allow=never", "--no-replace-objects"]
         );
     }
 
@@ -375,8 +408,18 @@ mod tests {
             let at = a.iter().position(|x| *x == "--end-of-options").unwrap();
             assert_eq!(a[at + 1..], after, "{a:?}");
         }
-        assert_eq!(strings(&clone(&url, repo))[1], "--no-recurse-submodules");
-        assert_eq!(strings(&push(None))[1], "--set-upstream");
+        assert_eq!(
+            strings(&clone(&url, repo))[1..4],
+            ["--no-recurse-submodules", "--origin", "origin"]
+        );
+        assert_eq!(
+            strings(&push(None))[1..3],
+            ["--no-recurse-submodules", "--set-upstream"]
+        );
+        assert_eq!(
+            strings(&push(Some("refs/heads/main")))[1],
+            "--no-recurse-submodules"
+        );
     }
 
     #[test]

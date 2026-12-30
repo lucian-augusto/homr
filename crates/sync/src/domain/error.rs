@@ -31,8 +31,18 @@ pub enum SyncError {
     SecretsFound(Vec<Finding>),
     /// homr can't name it, so can't scan or stage it safely: a lossy
     /// conversion could make two files one.
-    #[error("the file name {path:?} isn't valid UTF-8, which homr can't handle: rename it")]
-    NotUtf8 { path: String },
+    #[error(
+        "the {what} {path:?} isn't valid UTF-8, which homr can't handle: rename it with git \
+         and commit that (git mv, git commit), then try again"
+    )]
+    NotUtf8 { what: &'static str, path: String },
+    /// `origin` has a push URL of its own (`remote.origin.pushurl`):
+    /// changing its URL alone would leave pushes going to the old one.
+    #[error(
+        "origin pushes to a URL of its own (remote.origin.pushurl): change or remove it with \
+         git, then set the remote again"
+    )]
+    SeparatePushUrl,
     /// git refused or failed; `detail` is what it said, filtered.
     #[error("git {action} failed: {detail}")]
     Git {
@@ -76,9 +86,11 @@ impl SyncError {
         }
     }
 
-    /// `path` as git gave it, shown lossily and filtered.
-    pub fn not_utf8(path: &[u8]) -> Self {
+    /// `path` (a file name, a branch name: `what`) as git gave it, shown
+    /// lossily and filtered.
+    pub fn not_utf8(what: &'static str, path: &[u8]) -> Self {
         Self::NotUtf8 {
+            what,
             path: text::plain(&String::from_utf8_lossy(path)),
         }
     }
@@ -284,8 +296,9 @@ mod tests {
     #[test]
     fn a_name_that_isnt_utf8_is_shown_lossily_and_filtered() {
         assert_eq!(
-            SyncError::not_utf8(b"caf\xe9\x1b[2J.conf").to_string(),
-            "the file name \"caf\u{fffd}[2J.conf\" isn't valid UTF-8, which homr can't handle: rename it"
+            SyncError::not_utf8("file name", b"caf\xe9\x1b[2J.conf").to_string(),
+            "the file name \"caf\u{fffd}[2J.conf\" isn't valid UTF-8, which homr can't handle: \
+             rename it with git and commit that (git mv, git commit), then try again"
         );
     }
 

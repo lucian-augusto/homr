@@ -10,25 +10,26 @@ use crate::domain::{Change, ChangeKind, CommittedFile, SyncError};
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Status {
     pub branch: Option<String>,
-    /// Its name, ahead, behind; `None` if there is none, or it is gone.
-    pub upstream: Option<(String, u32, u32)>,
+    /// Its name, and ahead and behind: no counts if it is gone.
+    pub upstream: Option<(String, Option<(u32, u32)>)>,
     pub changes: Vec<Change>,
 }
 
-fn utf8(bytes: &[u8]) -> Result<String, SyncError> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| SyncError::not_utf8(bytes))
+/// `what` (a file name, a branch name) as text, or the error that says so.
+fn utf8(what: &'static str, bytes: &[u8]) -> Result<String, SyncError> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| SyncError::not_utf8(what, bytes))
 }
 
-/// A path from git: never empty.
-fn git_path(bytes: &[u8]) -> Result<String, SyncError> {
+/// A path from git's `action`: never empty.
+fn git_path(action: &'static str, bytes: &[u8]) -> Result<String, SyncError> {
     if bytes.is_empty() {
-        return Err(malformed("an empty path"));
+        return Err(malformed(action, "an empty path"));
     }
-    utf8(bytes)
+    utf8("file name", bytes)
 }
 
-fn malformed(what: &str) -> SyncError {
-    SyncError::git("status", &format!("unexpected output from git ({what})"))
+fn malformed(action: &'static str, what: &str) -> SyncError {
+    SyncError::git(action, &format!("unexpected output from git ({what})"))
 }
 
 /// The first `n` space-separated fields of `entry`, then the rest whole
@@ -40,9 +41,14 @@ fn fields(entry: &[u8], n: usize) -> Option<(Vec<&[u8]>, &[u8])> {
     (head.len() == n).then_some((head, rest))
 }
 
+/// A change's `XY`: the index's side, then the working tree's.
+fn xy(field: &[u8]) -> Result<[u8; 2], SyncError> {
+    <[u8; 2]>::try_from(field).map_err(|_| malformed("status", "a change's XY"))
+}
+
 /// From a change's `XY`: the index's side if it has one, else the working
 /// tree's.
-fn kind(xy: &[u8]) -> ChangeKind {
+fn kind(xy: [u8; 2]) -> ChangeKind {
     let side = if xy[0] == b'.' { xy[1] } else { xy[0] };
     match side {
         b'A' | b'C' => ChangeKind::Added,
@@ -61,43 +67,48 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
         match entry.first() {
             Some(b'#') => {
                 if let Some(head) = entry.strip_prefix(b"# branch.head ") {
-                    status.branch = (head != b"(detached)").then(|| utf8(head)).transpose()?;
+                    status.branch = (head != b"(detached)")
+                        .then(|| utf8("branch name", head))
+                        .transpose()?;
                 } else if let Some(name) = entry.strip_prefix(b"# branch.upstream ") {
-                    upstream = Some(utf8(name)?);
+                    upstream = Some(utf8("branch name", name)?);
                 } else if let Some(ab) = entry.strip_prefix(b"# branch.ab ") {
-                    counts = Some(ahead_behind(ab).ok_or_else(|| malformed("branch.ab"))?);
+                    counts =
+                        Some(ahead_behind(ab).ok_or_else(|| malformed("status", "branch.ab"))?);
                 }
             }
             Some(b'1') => {
-                let (f, file) = fields(entry, 8).ok_or_else(|| malformed("entry"))?;
-                let xy = f[1];
+                let (f, file) = fields(entry, 8).ok_or_else(|| malformed("status", "entry"))?;
+                let xy = xy(f[1])?;
                 status.changes.push(Change {
-                    path: git_path(file)?,
+                    path: git_path("status", file)?,
                     kind: kind(xy),
                     unstaged: xy[1] != b'.',
                 });
             }
             Some(b'2') => {
-                let (f, file) = fields(entry, 9).ok_or_else(|| malformed("rename"))?;
-                let from = entries.next().ok_or_else(|| malformed("rename"))?;
-                let xy = f[1];
+                let (f, file) = fields(entry, 9).ok_or_else(|| malformed("status", "rename"))?;
+                let from = entries
+                    .next()
+                    .ok_or_else(|| malformed("status", "rename"))?;
+                let xy = xy(f[1])?;
                 let kind = if xy[0] == b'R' {
                     ChangeKind::Renamed {
-                        from: git_path(from)?,
+                        from: git_path("status", from)?,
                     }
                 } else {
                     ChangeKind::Added
                 };
                 status.changes.push(Change {
-                    path: git_path(file)?,
+                    path: git_path("status", file)?,
                     kind,
                     unstaged: xy[1] != b'.',
                 });
             }
             Some(b'u') => {
-                let (_, file) = fields(entry, 10).ok_or_else(|| malformed("conflict"))?;
+                let (_, file) = fields(entry, 10).ok_or_else(|| malformed("status", "conflict"))?;
                 status.changes.push(Change {
-                    path: git_path(file)?,
+                    path: git_path("status", file)?,
                     kind: ChangeKind::Conflicted,
                     unstaged: true,
                 });
@@ -105,9 +116,9 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
             Some(b'?') => {
                 let file = entry
                     .strip_prefix(b"? ")
-                    .ok_or_else(|| malformed("untracked"))?;
+                    .ok_or_else(|| malformed("status", "untracked"))?;
                 status.changes.push(Change {
-                    path: git_path(file)?,
+                    path: git_path("status", file)?,
                     kind: ChangeKind::Untracked,
                     unstaged: true,
                 });
@@ -116,7 +127,7 @@ pub(super) fn status(out: &[u8]) -> Result<Status, SyncError> {
         }
     }
     // An upstream with no counts is gone: the remote no longer has it.
-    status.upstream = upstream.zip(counts).map(|(name, (a, b))| (name, a, b));
+    status.upstream = upstream.map(|name| (name, counts));
     Ok(status)
 }
 
@@ -140,13 +151,17 @@ pub(super) fn files_of_commits(out: &[u8]) -> Result<Vec<CommittedFile>, SyncErr
     let mut entries = out.split(|&b| b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
         if let Some(meta) = entry.strip_prefix(b":") {
-            let path = entries.next().ok_or_else(|| malformed("diff-tree"))?;
+            let path = entries
+                .next()
+                .ok_or_else(|| malformed("diff-tree", "an entry"))?;
             let fields: Vec<&[u8]> = meta.split(|&b| b == b' ').collect();
             let [_, mode, _, blob, _] = fields[..] else {
-                return Err(malformed("diff-tree"));
+                return Err(malformed("diff-tree", "an entry"));
             };
-            let commit = commit.clone().ok_or_else(|| malformed("diff-tree"))?;
-            let path = git_path(path)?;
+            let commit = commit
+                .clone()
+                .ok_or_else(|| malformed("diff-tree", "an entry"))?;
+            let path = git_path("diff-tree", path)?;
             if !seen.insert((commit.clone(), path.clone())) {
                 continue;
             }
@@ -166,7 +181,7 @@ fn hex(bytes: &[u8]) -> Result<String, SyncError> {
     if !bytes.is_empty() && bytes.iter().all(u8::is_ascii_hexdigit) {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     } else {
-        Err(malformed("object id"))
+        Err(malformed("diff-tree", "an object id"))
     }
 }
 
@@ -203,7 +218,7 @@ mod tests {
         ]);
         let s = status(&out).unwrap();
         assert_eq!(s.branch.as_deref(), Some("main"));
-        assert_eq!(s.upstream, Some(("origin/main".into(), 2, 3)));
+        assert_eq!(s.upstream, Some(("origin/main".into(), Some((2, 3)))));
         let got: Vec<(&str, &ChangeKind, bool)> = s
             .changes
             .iter()
@@ -232,20 +247,55 @@ mod tests {
         let s = status(&nul(&["# branch.head (detached)"])).unwrap();
         assert_eq!(s.branch, None);
         let gone = nul(&["# branch.head main", "# branch.upstream origin/main"]);
-        assert_eq!(status(&gone).unwrap().upstream, None, "no counts: gone");
+        assert_eq!(
+            status(&gone).unwrap().upstream,
+            Some(("origin/main".into(), None)),
+            "no counts: gone, but still named"
+        );
         assert_eq!(status(b"").unwrap(), Status::default());
     }
 
     #[test]
-    fn a_name_that_isnt_utf8_stops_it() {
+    fn a_name_that_isnt_utf8_stops_it_and_says_what_it_is() {
         let mut out = b"? caf\xe9".to_vec();
         out.push(0);
-        assert!(matches!(status(&out), Err(SyncError::NotUtf8 { .. })));
+        assert!(matches!(
+            status(&out),
+            Err(SyncError::NotUtf8 {
+                what: "file name",
+                ..
+            })
+        ));
+        let mut out = b"# branch.head caf\xe9".to_vec();
+        out.push(0);
+        assert!(matches!(
+            status(&out),
+            Err(SyncError::NotUtf8 {
+                what: "branch name",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_malformed_entry_names_the_command_it_came_from() {
+        let e = files_of_commits(&nul(&["not hex"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("git diff-tree failed"), "{e}");
+        let e = status(&nul(&["? "])).unwrap_err().to_string();
+        assert!(e.starts_with("git status failed"), "{e}");
     }
 
     #[test]
     fn output_it_can_t_read_is_an_error() {
-        for bad in ["1 .M short", "2 R. x", "# branch.ab +x -1", "? "] {
+        for bad in [
+            "1 .M short",
+            "2 R. x",
+            "# branch.ab +x -1",
+            "? ",
+            "1 M N... 100644 100644 100644 a b short-xy",
+        ] {
             assert!(status(&nul(&[bad])).is_err(), "{bad}");
         }
     }
